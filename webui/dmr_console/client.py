@@ -8,6 +8,8 @@
   失联时全部按钮禁用。``kind`` 取 connect / timeout / protocol。
 
 令牌与口令只放进请求，不进异常文字、日志或 repr。每次请求有总时限（``timeout_s``），不依赖传输自己的超时。
+
+国际化（v3）：失联原因等控制台自己写的说明在产生时按当前语言（``tr``）；内核信封里的 ``message`` 原样保留。
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from dmr_console.i18n import N_, tr
 from dmr_console.settings import is_loopback_host
 
 log = logging.getLogger(__name__)
@@ -27,11 +30,11 @@ log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_S = 3.0
 DEFAULT_CONNECT_TIMEOUT_S = 1.0
 
-_KIND_TEXT = {"connect": "无法连接内核", "timeout": "请求内核超时", "protocol": "内核响应无法解析"}
+_KIND_TEXT = {"connect": N_("无法连接内核"), "timeout": N_("请求内核超时"), "protocol": N_("内核响应无法解析")}
 
 
 class KernelUnreachable(Exception):
-    """与内核失联。``reason`` 是给人看的中文原因，不含令牌或口令。"""
+    """与内核失联。``reason`` 是给人看的原因（产生时的当前语言），不含令牌或口令。"""
 
     def __init__(self, reason: str, kind: str = "connect") -> None:
         super().__init__(reason)
@@ -93,7 +96,8 @@ class KernelApi(Protocol):
 
 
 def _unreachable(kind: str, detail: str = "") -> KernelUnreachable:
-    text = _KIND_TEXT[kind] + (f"（{detail}）" if detail else "")
+    reason = tr(_KIND_TEXT[kind])
+    text = tr("{reason}（{detail}）").format(reason=reason, detail=detail) if detail else reason
     return KernelUnreachable(text, kind)
 
 
@@ -154,7 +158,7 @@ class KernelClient:
             parsed = True
         if 200 <= status < 300:
             if not parsed:
-                raise _unreachable("protocol", f"HTTP {status}，正文不是 JSON")
+                raise _unreachable("protocol", tr("HTTP {status}，正文不是 JSON").format(status=status))
             return payload
         if status >= 400:
             if parsed and isinstance(payload, dict) and isinstance(payload.get("code"), str):
@@ -163,20 +167,21 @@ class KernelClient:
                 raise KernelError(status, payload["code"], message if isinstance(message, str) else "", extra)
             if status < 500:
                 detail = payload.get("detail") if parsed and isinstance(payload, dict) else None
-                raise KernelError(status, f"http_{status}", detail if isinstance(detail, str) else f"内核返回 HTTP {status}")
+                text = detail if isinstance(detail, str) else tr("内核返回 HTTP {status}").format(status=status)
+                raise KernelError(status, f"http_{status}", text)
         raise _unreachable("protocol", f"HTTP {status}")
 
     @staticmethod
     def _object(payload: Any, what: str) -> dict:
         if not isinstance(payload, dict):
-            raise _unreachable("protocol", f"{what}不是 JSON 对象")
+            raise _unreachable("protocol", tr("{what}不是 JSON 对象").format(what=tr(what)))
         return payload
 
     @classmethod
     def _items(cls, payload: Any, what: str) -> list[dict]:
         items = cls._object(payload, what).get("items")
         if not isinstance(items, list):
-            raise _unreachable("protocol", f"{what}缺少 items 列表")
+            raise _unreachable("protocol", tr("{what}缺少 items 列表").format(what=tr(what)))
         return items
 
     # ------------------------------------------------------------ 会话
@@ -186,13 +191,13 @@ class KernelClient:
 
     async def login(self, username: str, password: str) -> LoginResult:
         payload = self._object(await self._call("POST", "/auth/login", body={"username": username, "password": password}),
-                               "登录响应")
+                               N_("登录响应"))
         token, operator, session_id = payload.get("token"), payload.get("operator"), payload.get("session_id")
         # 内核的会话号是整数（会话表的行号）；也接受字符串，统一按字符串保存。布尔值不算。
         if isinstance(session_id, int) and not isinstance(session_id, bool):
             session_id = str(session_id)
         if not (isinstance(token, str) and token and isinstance(operator, str) and isinstance(session_id, str) and session_id):
-            raise _unreachable("protocol", "登录响应缺少字段")
+            raise _unreachable("protocol", tr("登录响应缺少字段"))
         idle = payload.get("idle_timeout_min")
         return LoginResult(token=token, operator=operator, session_id=session_id,
                            idle_timeout_min=idle if isinstance(idle, (int, float)) and not isinstance(idle, bool) else None)
@@ -257,11 +262,11 @@ class KernelClient:
 
     async def post(self, token: str, path: str, body: Any = None) -> dict:
         """操作类与席位接口的 POST。返回内核给的 JSON 对象（成功信封 ``{"op_id","status","result"}`` 或席位报文）。"""
-        return self._object(await self._call("POST", path, token=token, body=body), f"{path} 响应")
+        return self._object(await self._call("POST", path, token=token, body=body), tr("{path} 响应").format(path=path))
 
     async def put_config(self, token: str, key: str, body: Any) -> dict:
         """``PUT /config/{key}``，``body`` 是 ``{"op_id","value"}``。返回 ``{key, old, new, applies, affects_existing}``。"""
-        return self._object(await self._call("PUT", f"/config/{quote(key, safe='')}", token=token, body=body), "config 响应")
+        return self._object(await self._call("PUT", f"/config/{quote(key, safe='')}", token=token, body=body), N_("config 响应"))
 
     async def operation(self, token: str, op_id: str) -> dict:
         return self._object(await self._call("GET", f"/operations/{quote(op_id, safe='')}", token=token), "operations")

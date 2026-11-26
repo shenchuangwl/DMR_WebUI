@@ -2,6 +2,9 @@
 
 内核给的是 JSON；这里把它变成页面直接显示的字符串行。数值一律走 ``fmt``（Decimal，不经 float）；
 坏数据（None、数字、缺字段）不抛异常：非字典的条目被忽略，缺字段显示「—」。
+
+国际化（v3）：控制台自己的文字按当前语言（``tr``）；内核给的自由文本（备注、原因、告警内容……）原样透传。
+模块级常量是源文（``N_``），页面直接用常量时要自己 ``tr()``。
 """
 from __future__ import annotations
 
@@ -12,26 +15,27 @@ from typing import Any, Mapping
 
 from dmr_console import labels as L
 from dmr_console.fmt import DASH, fmt_age, fmt_number, fmt_remaining, fmt_signed_money, fmt_time, sign_of
+from dmr_console.i18n import N_, tr, trn
 
 POSITION_GROUP_KEYS = ("strategy", "mixed", "takeover", "ai", "other", "pending", "external")
 
 GROUP_TITLES = {
-    "strategy": "策略仓",
-    "mixed": "混合仓",
-    "takeover": "接管仓",
-    "ai": "AI 仓",
-    "other": "其他归属",
-    "pending": "待确认仓",
-    "external": "外部仓（已忽略）",
+    "strategy": N_("策略仓"),
+    "mixed": N_("混合仓"),
+    "takeover": N_("接管仓"),
+    "ai": N_("AI 仓"),
+    "other": N_("其他归属"),
+    "pending": N_("待确认仓"),
+    "external": N_("外部仓（已忽略）"),
 }
 GROUP_HINTS = {
-    "strategy": "模型 1 开的仓，由系统托管并保护",
-    "mixed": "策略仓与接管仓合并而成，单列统计",
-    "takeover": "手动开的仓，已按接管规则托管",
-    "ai": "模型 3（预留）开的仓",
-    "other": "归属字段不在已知取值内，原样列出",
-    "pending": "系统还不确定怎么处理：不会自动平仓，也不会替你设止损",
-    "external": "已被你忽略的外部仓：系统只读，不会动它",
+    "strategy": N_("模型 1 开的仓，由系统托管并保护"),
+    "mixed": N_("策略仓与接管仓合并而成，单列统计"),
+    "takeover": N_("手动开的仓，已按接管规则托管"),
+    "ai": N_("模型 3（预留）开的仓"),
+    "other": N_("归属字段不在已知取值内，原样列出"),
+    "pending": N_("系统还不确定怎么处理：不会自动平仓，也不会替你设止损"),
+    "external": N_("已被你忽略的外部仓：系统只读，不会动它"),
 }
 OWNERSHIP_GROUP = {"strategy": "strategy", "takeover": "takeover", "ai": "ai"}
 OPLOG_CAP = 1000
@@ -52,8 +56,9 @@ def _dash(text: Any) -> str:
     return text if isinstance(text, str) and text else DASH
 
 
-def _flag_text(value: Any, yes: str, no: str, unknown: str = "未知") -> str:
-    return yes if value is True else no if value is False else unknown
+def _flag_text(value: Any, yes: str, no: str, unknown: str = N_("未知")) -> str:
+    """三态取值 → 文字（参数是源文，返回当前语言）。"""
+    return tr(yes) if value is True else tr(no) if value is False else tr(unknown)
 
 
 def _label(table: Mapping[str, str], code: Any) -> str:
@@ -87,7 +92,7 @@ def _stop_text(item: Mapping[str, Any]) -> str:
     note = note if isinstance(note, str) else ""
     if not note:
         return price
-    return note if price == DASH else f"{price}（{note}）"
+    return note if price == DASH else tr("{price}（{note}）").format(price=price, note=note)  # 备注是内核原文
 
 
 def _leverage_text(item: Mapping[str, Any]) -> str:
@@ -101,11 +106,11 @@ def _leverage_text(item: Mapping[str, Any]) -> str:
 def _consistency_text(item: Mapping[str, Any]) -> str:
     consistent = item.get("consistent")
     if consistent is True:
-        return "一致"
+        return tr("一致")
     if consistent is False:
         exchange_qty = item.get("exchange_qty")
-        return f"不一致（交易所 {fmt_number(exchange_qty)}）" if exchange_qty is not None else "不一致"
-    return "未知"
+        return tr("不一致（交易所 {qty}）").format(qty=fmt_number(exchange_qty)) if exchange_qty is not None else tr("不一致")
+    return tr("未知")
 
 
 def _row(item: Mapping[str, Any], tz: tzinfo | None) -> dict:
@@ -115,7 +120,7 @@ def _row(item: Mapping[str, Any], tz: tzinfo | None) -> dict:
     consistent, unconfirmed = item.get("consistent"), item.get("has_unconfirmed_orders")
     opened = fmt_time(item.get("open_time_ms"), tz)
     if opened != DASH and item.get("open_time_estimated") is True:
-        opened += "（估计）"
+        opened = tr("{time}（估计）").format(time=opened)
     flags = item.get("pending_flags")
     note = item.get("origin_note")
     return {
@@ -136,13 +141,13 @@ def _row(item: Mapping[str, Any], tz: tzinfo | None) -> dict:
         "stop": _stop_text(item),
         "exit": _label(L.EXIT_RULESET_LABELS, item.get("exit_ruleset")),
         "consistent": _consistency_text(item),
-        "unconfirmed": _flag_text(unconfirmed, "有", "无"),
-        "closing": _flag_text(item.get("closing"), "是", "否"),
+        "unconfirmed": _flag_text(unconfirmed, N_("有"), N_("无")),
+        "closing": _flag_text(item.get("closing"), N_("是"), N_("否")),
         "opened": opened,
         "leverage": _leverage_text(item),
         "pending_reason": _label(L.PENDING_REASON_LABELS, item.get("pending_reason")),
-        "exchange_stop": _flag_text(item.get("has_stop_on_exchange"), "有", "无"),
-        "flags": "、".join(str(f) for f in flags if f) if isinstance(flags, list) else "",
+        "exchange_stop": _flag_text(item.get("has_stop_on_exchange"), N_("有"), N_("无")),
+        "flags": tr("、").join(str(f) for f in flags if f) if isinstance(flags, list) else "",
         "note": note if isinstance(note, str) else "",
         "version": item.get("version"),
         # 登记仓没有系统保护是最严重的情形；本地与交易所不一致、有未确认的订单要提醒
@@ -165,7 +170,7 @@ def group_positions(registered: Any, external: Any, *, tz: tzinfo | None = None)
             key = _group_key(item, from_external=from_external)
             if key is not None:
                 buckets[key].append(_row(item, tz))
-    return [PositionGroup(key=key, title=GROUP_TITLES[key], hint=GROUP_HINTS[key],
+    return [PositionGroup(key=key, title=tr(GROUP_TITLES[key]), hint=tr(GROUP_HINTS[key]),
                           rows=tuple(sorted(buckets[key], key=_sort_key))) for key in POSITION_GROUP_KEYS]
 
 
@@ -225,7 +230,7 @@ def merge_oplog(existing: Any, incoming: Any, *, cap: int = OPLOG_CAP) -> list[d
 
 # ------------------------------------------------------------------ 选币名单（内核 GET /watchlist）
 
-AVOID_NONE = "无"
+AVOID_NONE = N_("无")
 
 
 def watchlist_rows(data: Any, *, tz: tzinfo | None = None) -> list[dict]:
@@ -233,15 +238,16 @@ def watchlist_rows(data: Any, *, tz: tzinfo | None = None) -> list[dict]:
     rows = []
     for item in _dicts(_map_of(data).get("members")):
         avoid = item.get("avoid_reason")
-        avoid_text = avoid if isinstance(avoid, str) and avoid else AVOID_NONE
+        given = isinstance(avoid, str) and bool(avoid)  # 内核给了避让原因（原文透传，不翻译）
         rows.append({
             "symbol": _dash(item.get("symbol")),
             "side": _label(L.SIDE_LABELS, item.get("direction")),
             "score": fmt_number(item.get("score")),
             "first_selected": fmt_time(item.get("first_selected_ms"), tz),
-            "held": "已持仓" if item.get("held") is True else "否",
-            "avoid": avoid_text,
-            "row_class": "dmr-row-warn" if avoid_text != AVOID_NONE else "",
+            "held": tr("已持仓") if item.get("held") is True else tr("否"),
+            "avoid": avoid if given else tr(AVOID_NONE),
+            # 标黄按内核原文判断，不比较翻译后的文字：内核给的原因恰好是源文「无」时与原来一样不标
+            "row_class": "dmr-row-warn" if given and avoid != AVOID_NONE else "",
         })
     return rows
 
@@ -255,26 +261,29 @@ def rejected_rows(data: Any) -> list[dict]:
 def watchlist_summary(data: Any, *, now_ms: int, tz: tzinfo | None = None) -> dict[str, str]:
     """名单页顶部的几行字：有效与否（无效带原因）、成员数、有效期、业务日、最近拉取。"""
     if not isinstance(data, Mapping):
-        return {"status": "尚无数据", "tone": "unknown", "count": DASH, "valid_until": DASH, "date": DASH, "fetched": DASH}
+        return {"status": tr("尚无数据"), "tone": "unknown", "count": DASH, "valid_until": DASH, "date": DASH, "fetched": DASH}
     valid = data.get("valid")
     reason = data.get("reason") if isinstance(data.get("reason"), str) else ""
     if valid is True:
-        status, tone = "有效", "ok"
+        status, tone = tr("有效"), "ok"
     elif valid is False:
-        status, tone = (f"无效：{reason}" if reason else "无效"), "warn"
+        status, tone = (tr("无效：{reason}").format(reason=reason) if reason else tr("无效")), "warn"
     else:
-        status, tone = "未知", "unknown"
+        status, tone = tr("未知"), "unknown"
     until = data.get("valid_until_ms")
     if isinstance(until, int) and not isinstance(until, bool):
-        valid_until = f"{fmt_time(until, tz)}（{fmt_remaining(until - now_ms)}）" if until > now_ms else f"{fmt_time(until, tz)}（已到期）"
+        until_text = fmt_time(until, tz)
+        valid_until = (tr("{time}（{left}）").format(time=until_text, left=fmt_remaining(until - now_ms)) if until > now_ms
+                       else tr("{time}（已到期）").format(time=until_text))
     else:
         valid_until = DASH
     fetched = data.get("fetched_ms")
     members = data.get("members")
+    count = len(_dicts(members)) if isinstance(members, list) else None
     date = data.get("business_date")
     return {
         "status": status, "tone": tone,
-        "count": f"成员 {len(_dicts(members))} 个" if isinstance(members, list) else DASH,
+        "count": trn("成员 {count} 个", count).format(count=count) if count is not None else DASH,
         "valid_until": valid_until,
         "date": date if isinstance(date, str) and date else DASH,
         "fetched": fmt_age(now_ms - fetched) if isinstance(fetched, int) and not isinstance(fetched, bool) else DASH,
@@ -302,7 +311,12 @@ def alert_rows(items: Any, *, tz: tzinfo | None = None) -> list[dict]:
             "tone": ALERT_TONES.get(level, "warn") if isinstance(level, str) else "warn",
             "kind": _dash(item.get("kind")),
             "message": _dash(item.get("message")),
-            "delivered": _flag_text(delivered, "已送达", "未送达", DASH),
+            "delivered": _flag_text(delivered, N_("已送达"), N_("未送达"), DASH),
         })
     return rows
 
+
+# v3：风险视图（riskviews.py）复用的单元格写法，与持仓表逐字相同
+label = _label
+leverage_text = _leverage_text
+stop_text = _stop_text

@@ -53,6 +53,26 @@ def test_trade_row_shows_what_the_plan_asks_for():
     assert row["duration"] == "1 小时" and row["return_pct"] == "1.57%" and row["pnl_sign"] == 1
 
 
+def test_trade_return_pct_is_the_kernel_ratio_shown_as_a_percentage():
+    """P-18a：内核的 return_pct 是比值（net_pnl / open_notional）；显示值 = 比值 × 100，四舍五入两位，与统计页盈利率同一换算。"""
+    from decimal import ROUND_HALF_UP, Decimal
+
+    from dmr_console.tradeviews import stats_headline, trade_rows
+
+    trade = make_trade()
+    (row,) = trade_rows(make_trades(trade), tz=UTC7)
+    expected = (Decimal(trade["net_pnl"]) / Decimal(trade["open_notional"]) * 100).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    assert row["return_pct"] == f"{expected}%" == "1.57%"
+    # 演练复现的那一笔（净盈亏 2.02103830 / 开仓名义 63.5189）：内核给 0.0318179…，应显示 3.18%，不是 0.03%
+    drill = make_trade(net_pnl="2.02103830", open_notional="63.5189", return_pct="0.0318179")
+    assert trade_rows(make_trades(drill), tz=UTC7)[0]["return_pct"] == "3.18%"
+    assert trade_rows(make_trades(make_trade(return_pct="-0.004")), tz=UTC7)[0]["return_pct"] == "-0.40%"
+    assert trade_rows(make_trades(make_trade(return_pct=None)), tz=UTC7)[0]["return_pct"] == "—"
+    # 与统计页「盈利率」同一换算：同一个比值两处显示相同
+    rate = {item["key"]: item["value"] for item in stats_headline(make_stat_block(profit_rate=trade["return_pct"]))}
+    assert rate["profit_rate"] == row["return_pct"]
+
+
 def test_trade_rows_mark_mixed_estimated_open_time_and_losses():
     from dmr_console.tradeviews import trade_rows
 

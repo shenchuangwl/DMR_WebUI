@@ -1,12 +1,15 @@
 """界面格式化。内核给的数值一律是字符串：这里只用 Decimal，不经过 float；任何输入都不抛异常。
 
 时间：内核一律 UTC 毫秒，只有界面层换成本地时间显示（本机 +07）。
+国际化：时长与相对时间的单位走翻译层（``tr``），数字本身、千分位、ISO 时间与「—」两种语言一致。
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone, tzinfo
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any
+
+from dmr_console.i18n import tr
 
 DASH = "—"
 
@@ -105,14 +108,14 @@ def fmt_age(delta_ms: int | float | None) -> str:
         return DASH
     seconds = int(delta_ms // 1000)
     if seconds < 1:
-        return "刚刚"
+        return tr("刚刚")
     if seconds < 60:
-        return f"{seconds} 秒前"
+        return tr("{n} 秒前").format(n=seconds)
     if seconds < 3600:
-        return f"{seconds // 60} 分钟前"
+        return tr("{n} 分钟前").format(n=seconds // 60)
     if seconds < 86400:
-        return f"{seconds // 3600} 小时前"
-    return f"{seconds // 86400} 天前"
+        return tr("{n} 小时前").format(n=seconds // 3600)
+    return tr("{n} 天前").format(n=seconds // 86400)
 
 
 def fmt_remaining(delta_ms: int | float | None) -> str:
@@ -120,7 +123,7 @@ def fmt_remaining(delta_ms: int | float | None) -> str:
     if delta_ms is None:
         return DASH
     if int(delta_ms // 1000) <= 0:
-        return "已到期"
+        return tr("已到期")
     return fmt_span(delta_ms)
 
 
@@ -130,10 +133,10 @@ def fmt_span(delta_ms: int | float | None) -> str:
         return DASH
     seconds = max(int(delta_ms // 1000), 0)
     if seconds < 60:
-        return f"{seconds} 秒"
+        return tr("{s} 秒").format(s=seconds)
     if seconds < 3600:
         minutes, rest = divmod(seconds, 60)
-        return f"{minutes} 分钟" if rest == 0 else f"{minutes} 分 {rest} 秒"
+        return tr("{m} 分钟").format(m=minutes) if rest == 0 else tr("{m} 分 {s} 秒").format(m=minutes, s=rest)
     hours, rest = divmod(seconds, 3600)
     minutes = rest // 60
-    return f"{hours} 小时" if minutes == 0 else f"{hours} 小时 {minutes} 分"
+    return tr("{h} 小时").format(h=hours) if minutes == 0 else tr("{h} 小时 {m} 分").format(h=hours, m=minutes)

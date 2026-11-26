@@ -27,12 +27,18 @@ def test_run_kwargs_listen_on_loopback_only_without_reload_or_browser_or_workers
     assert "workers" not in kwargs and "on_air" not in kwargs and "ssl_certfile" not in kwargs
     assert kwargs["storage_secret"] == "s" * 40
     assert kwargs["show_welcome_message"] is False
+    assert kwargs["reconnect_timeout"] == 15.0
 
 
 def test_the_port_comes_from_the_environment_but_the_host_stays_on_loopback():
     kwargs = entry.run_kwargs(load_settings({"DMR_CONSOLE_PORT": "19999"}, webui_root=ROOT), "s" * 40)
     assert (kwargs["host"], kwargs["port"]) == ("127.0.0.1", 19999)
     assert entry.run_kwargs(load_settings({"DMR_CONSOLE_HOST": "::1"}, webui_root=ROOT), "s" * 40)["host"] == "::1"
+
+
+def test_reconnect_timeout_comes_from_the_environment():
+    settings = load_settings({"DMR_CONSOLE_RECONNECT_TIMEOUT_S": "12"}, webui_root=ROOT)
+    assert entry.run_kwargs(settings, "s" * 40)["reconnect_timeout"] == 12.0
 
 
 def test_the_session_cookie_has_its_own_name_and_is_same_site_strict():
@@ -134,7 +140,8 @@ def test_main_starts_the_app_with_a_fresh_secret_and_registers_the_pages(isolate
     secret_path = tmp_path / "var" / "console" / "session.secret"
     assert secret_path.read_text(encoding="ascii").strip() == kwargs["storage_secret"] and len(kwargs["storage_secret"]) >= 32
     assert stat.S_IMODE(secret_path.stat().st_mode) == 0o600
-    assert sorted(Client.page_routes.values()) == ["/", "/dev", "/kline", "/login", "/oplog", "/positions", "/settings", "/stats", "/trades", "/watchlist"]
+    assert sorted(Client.page_routes.values()) == ["/", "/dev", "/kline", "/login", "/oplog", "/positions", "/risk", "/settings", "/stats",
+                                                   "/strategy", "/trades", "/watchlist"]  # v3 新增 /risk、/strategy（只读）
     assert app._shutdown_handlers  # 关停时要关掉内核客户端与各会话的控制器
 
 
@@ -227,6 +234,7 @@ def test_ui_run_accepts_our_arguments_and_uvicorn_is_configured_for_loopback_sin
     config = uvicorn_stub[0]
     assert (config.host, config.port) == ("127.0.0.1", 19877)
     assert config.reload is False and config.workers == 1 and config.access_log is False
+    assert core.app.config.reconnect_timeout == 15.0
     assert config.ssl_certfile is None and config.uds is None and config.fd is None
     sessions = [m for m in core.app.user_middleware if m.cls is SessionMiddleware]
     assert len(sessions) == 1

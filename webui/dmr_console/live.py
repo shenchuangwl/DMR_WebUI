@@ -18,10 +18,12 @@ from collections.abc import Callable, Iterable
 from datetime import tzinfo
 from typing import Any
 
+from dmr_console import candlerun as K
 from dmr_console.actions import Actions
 from dmr_console.client import KernelApi, KernelError, KernelUnreachable
 from dmr_console.clock import Clock
 from dmr_console.events import PARTS, refresh_parts_for_frame
+from dmr_console.i18n import DEFAULT_LOCALE, locale_scope, tr
 from dmr_console.link import LinkMonitor
 from dmr_console.session import ConsoleSession
 from dmr_console.state import ButtonState, StatusBar, build_status_bar, button_states
@@ -35,8 +37,10 @@ DEFAULT_ALERTS_LIMIT = 50
 DEFAULT_STREAM_GRACE_S = 10.0  # 换页时旧页面先走、新页面随后到：宽限期内不重启事件流
 
 _ATTRS = {"state": "state", "positions": "positions", "external": "external", "alerts": "alerts", "watchlist": "watchlist",
-           "trades": "trades", "stats": "stats", "candles": "candles"}
+           "trades": "trades", "stats": "stats", "candles": "candles", "stats_trades": "stats_trades"}
 STATS_GROUPS = ("model", "ownership", "side", "symbol")  # 统计页的四张分组表，各向内核要一次
+# 统计页收益分析（v3）用的逐笔：按平仓时间新的在前，一次取到内核的单次上限（GET /trades 的 limit 最大 1000）
+STATS_TRADES_LIMIT = 1000
 
 
 def _item_id(item: Any) -> int | None:
@@ -49,7 +53,8 @@ class LiveController:
                  oplog_page: int = DEFAULT_OPLOG_PAGE, alerts_limit: int = DEFAULT_ALERTS_LIMIT,
                  stream_factory: Callable[["LiveController"], Any] | None = None,
                  stream_grace_s: float = DEFAULT_STREAM_GRACE_S, env_hint: str | None = None,
-                 operations_enabled: bool = False) -> None:
+                 operations_enabled: bool = False, locale_provider: Callable[[], str] | None = None,
+                 supplements: K.SupplementBook | None = None) -> None:
         self.api = api
         self.session = session
         self.tz = tz
@@ -60,6 +65,11 @@ class LiveController:
         self._alerts_limit = alerts_limit
         self._stream_factory = stream_factory
         self._grace_s = stream_grace_s
+        # 本会话的界面语言（v3）：事件流任务在第一个页面 attach 时创建，继承的是当时的语言；切换语言后事件流不重启，
+        # 所以事件流触发的刷新按这里给出的当前偏好设语言，失联原因等控制台文字与页面一致。没有提供就按默认语言。
+        self._locale_provider = locale_provider or (lambda: DEFAULT_LOCALE)
+        # K 线加大请求的台账（v2-#19 热修）：ConsoleService 给所有会话同一份，预算按（合约, 周期）算；没给就自己一份
+        self._supplements = supplements if supplements is not None else K.SupplementBook()
         self.actions = Actions(self, api, clock)
 
         self.state: dict | None = None
@@ -72,12 +82,19 @@ class LiveController:
         self.trades: dict | None = None  # 逐笔交易、统计、K 线同理：只有对应页面在线时才拉
         self.stats: dict | None = None
         self.candles: dict | None = None
+        # candles 里这份数据的合约、周期，以及要不要说明「更早的没有画出 / 没补到」（candlerun.gap_note）。三者与数据一起更新；
+        # candles_query 可能已经换了而新数据还没到，页面的标题与提示跟着这里走，不跟着查询参数走
+        self.candles_symbol: str | None = None
+        self.candles_tf: str | None = None
+        self.candles_gap: str | None = None
+        self.stats_trades: dict | None = None  # 统计页收益分析用的逐笔（与逐笔交易页的 trades 分开存，互不影响）
         self.trades_query: dict[str, Any] = {}
         self.stats_query: dict[str, Any] = {}
+        self.stats_trades_query: dict[str, Any] = {}
         self.candles_query: dict[str, Any] = {"symbol": "BTCUSDT", "tf": "15m", "limit": 200}
 
         self.fetched_ms: dict[str, int] = {}
-        self.versions: dict[str, int] = {part: 0 for part in (*PARTS, "watchlist", "trades", "stats", "candles")}
+        self.versions: dict[str, int] = {part: 0 for part in (*PARTS, "watchlist", "trades", "stats", "candles", "stats_trades")}
         self.errors: dict[str, str] = {}
         self.link = LinkMonitor(clock)
         self.link_version = 0
@@ -204,12 +221,80 @@ class LiveController:
     async def refresh_stats_if_due(self, *, max_age_s: float) -> bool:
         return await self._extra_if_due("stats", self.refresh_stats, max_age_s)
 
+    async def refresh_stats_trades(self, query: dict[str, Any] | None = None) -> None:
+        """统计页收益分析用（v3）：与统计同一时间范围（since_ms、until_ms）的逐笔，按平仓时间新的在前，最多 STATS_TRADES_LIMIT 笔
+        （内核的单次上限；``total`` 更大时页面写明「仅含最近 N 笔」）。``query`` 给了就记住，之后定时刷新沿用。
+        数据放在 ``stats_trades``，版本号与错误也按这个部分记；逐笔交易页的 ``trades`` 与 ``trades_query`` 不受影响。"""
+        if query is not None:
+            self.stats_trades_query = dict(query)
+        wanted = {**self.stats_trades_query, "limit": STATS_TRADES_LIMIT, "order": "desc"}
+        await self._refresh_extra("stats_trades", lambda: self.api.trades(self.session.token, **wanted))
+
+    async def refresh_stats_trades_if_due(self, *, max_age_s: float) -> bool:
+        return await self._extra_if_due("stats_trades", self.refresh_stats_trades, max_age_s)
+
     async def refresh_candles(self, query: dict[str, Any] | None = None) -> None:
-        """K 线页用：``query`` 是 ``{"symbol","tf"}``（可带 limit）。"""
+        """K 线页用：``query`` 是 ``{"symbol","tf"}``（可带 limit）。入库的是最新的连续一段（见 ``_fetch_candles``）。"""
         if query is not None:
             self.candles_query = dict(query)
         wanted = dict(self.candles_query)
-        await self._refresh_extra("candles", lambda: self.api.candles(self.session.token, **wanted))
+        await self._refresh_extra("candles", lambda: self._fetch_candles(wanted))
+
+    async def _fetch_candles(self, wanted: dict[str, Any]) -> Any:
+        """K 线的一次拉取（v2-#19 热修，规则见 ``candlerun``）：先按页面的参数要一次（基础请求）；内核给的序列停在过去或有洞、
+        而且加大能补上时，按台账的预算再要一次 ``limit=MORE_LIMIT``；返回最新的连续一段。健康的序列只有基础请求，回答原样返回。
+        基础请求失败照旧向上抛（错误、失联都由 ``_absorb`` 判定）。"""
+        token = self.session.token
+        base = await self.api.candles(token, **wanted)
+        if self.closed:  # 基础请求在途时会话结束了：结果不会入库，也不再为它发加大请求
+            return base
+        symbol, tf, limit = wanted.get("symbol"), wanted.get("tf"), wanted.get("limit")
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            limit = K.DEFAULT_LIMIT
+        asked = None
+        if K.wants_more(base, tf, limit, self._clock.now_ms()):
+            asked = await self._supplement_candles(token, wanted, K.last_open(base))
+            if self.closed:  # 加大请求在途时会话结束了：结果不会入库，下面三项也不动（它们说的是库里那份数据）
+                return base
+        view = K.compose(base, asked.data if asked is not None else None, tf, limit)
+        # 紧接着由 _absorb 把 view 入库，这三项与它同步
+        self.candles_symbol = symbol if isinstance(symbol, str) else None
+        self.candles_tf = tf if isinstance(tf, str) else None
+        self.candles_gap = K.gap_note(base, view, limit, failed=asked is not None and asked.failures > 0)
+        return view
+
+    async def _supplement_candles(self, token: str, wanted: dict[str, Any], base_last_ms: int | None) -> K.Supplement:
+        """按预算发加大请求，返回这个（合约, 周期）的台账（``data`` 是手上最新的连续段，可能是别的会话刚要到的；还没有就是 None）。
+
+        发之前先占位（``reserve``）：请求被取消（页面关了）、处理结果时出错，下一次轮询也不会重发。等锁的时候本会话结束了
+        或令牌失效了，就不发。
+        加大请求失败只记日志并退避，不向上抛：同一次拉取里基础请求刚成功，内核是活着的，不因这一次判失联；
+        内核真的挂了，下一次基础请求会照常判定。内核回答了但没补上（``Supplement.took`` 记成没补到）同样记日志。日志有节制：
+        连续没补到的第 1 次记一条，之后每 12 次（退避到 5 分钟后约一小时）一条。例外是令牌失效（401）：那是本会话的事，
+        不记在大家共用的台账上（只让这个合约隔 ``REVOKED_HOLD_MS`` 再发），向上抛，由 ``_absorb`` 作废会话。"""
+        entry = self._supplements.entry(wanted.get("symbol"), wanted["tf"], self._clock.now_ms())
+        async with entry.lock:
+            now = self._clock.now_ms()
+            if not (self.closed or self.session_invalid) and entry.should_ask(base_last_ms, now):
+                before = entry.not_before_ms
+                entry.reserve(now)
+                try:
+                    more = await self.api.candles(token, **{**wanted, "limit": K.MORE_LIMIT})
+                    now = self._clock.now_ms()
+                    entry.took(more, now)
+                    reason = "内核回答了，但没有补上最新的 K 线" if entry.failures else None
+                except Exception as exc:  # noqa: BLE001 - 没补到：退避后再试
+                    now = self._clock.now_ms()
+                    if isinstance(exc, KernelError) and exc.is_session_invalid:
+                        entry.not_before_ms = max(before, now + K.REVOKED_HOLD_MS)
+                        raise
+                    entry.failed(now)
+                    known = isinstance(exc, (KernelError, KernelUnreachable))  # 这两类的文字里没有令牌；其余只记类名
+                    reason = f"{type(exc).__name__}: {exc}" if known else type(exc).__name__
+                if reason is not None and (entry.failures == 1 or entry.failures % 12 == 0):
+                    log.warning("K 线加大请求失败（%s %s），%d 秒后才会再试：%s", wanted.get("symbol"), entry.tf,
+                                (entry.not_before_ms - now) // 1000, reason)
+        return entry
 
     async def refresh_candles_if_due(self, *, max_age_s: float) -> bool:
         return await self._extra_if_due("candles", self.refresh_candles, max_age_s)
@@ -260,11 +345,13 @@ class LiveController:
         """事件流的一帧：只重新拉它可能改变的部分。"""
         parts = refresh_parts_for_frame(frame)
         if parts:
-            await self.refresh(parts)
+            with locale_scope(self._locale_provider()):
+                await self.refresh(parts)
 
     async def handle_connected(self) -> None:
         """事件流（重）连上：断线期间错过的帧靠这次全量刷新补上。"""
-        await self.refresh(PARTS)
+        with locale_scope(self._locale_provider()):
+            await self.refresh(PARTS)
 
     # ------------------------------------------------------------ 批次
 
@@ -320,7 +407,7 @@ class LiveController:
                 if not isinstance(result, Exception):
                     raise result
                 log.error("读取 %s 时出现未预期的错误", part, exc_info=result)
-                self.errors[part] = f"内部错误（{type(result).__name__}）"
+                self.errors[part] = tr("内部错误（{name}）").format(name=type(result).__name__)
             else:
                 alive = True
                 store(part, result)

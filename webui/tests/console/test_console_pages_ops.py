@@ -253,8 +253,9 @@ async def test_close_all_previews_each_scope_then_confirms_with_a_password_and_s
         h.click("ca-scope-all_managed")
         await h.wait_until(lambda: len(api.posts_to("/ops/close_all/preview")) == 2, "第二档预览")
         assert api.posts_to("/ops/close_all/preview")[1] == {"scope": "all_managed"}
-        await h.wait_until(lambda: "BTCUSDT" in h.text("ca-included"), "包含列表")
-        assert "外部持仓永不包含" in h.text("ca-excluded")
+        await h.wait_until(lambda: [r["symbol"] for r in h.rows_of_table("ca-included-table")] == ["BTCUSDT"], "包含列表")
+        assert h.text("ca-included") == "将平掉（1）：" and h.text("ca-excluded") == "不在范围内（1）："
+        assert [(r["symbol"], r["reason"]) for r in h.rows_of_table("ca-excluded-table")] == [("ETHUSDT", "外部持仓永不包含")]
         h.type("ca-password", "pw-admin")
         await h.wait_until(lambda: h.enabled("ca-confirm"), "可确认")
         h.click("ca-confirm")
@@ -294,7 +295,7 @@ async def test_close_all_confirm_needs_a_password():
         await h.login()
         await open_dialog(h, "btn-close_all", "dlg-close-all")
         h.click("ca-scope-model")
-        await h.wait_until(lambda: "BTCUSDT" in h.text("ca-included"), "包含列表")
+        await h.wait_until(lambda: [r["symbol"] for r in h.rows_of_table("ca-included-table")] == ["BTCUSDT"], "包含列表")
         assert not h.enabled("ca-confirm")  # 口令为空
 
 
@@ -316,8 +317,8 @@ async def test_switch_goes_target_then_preview_then_mode_and_password_then_progr
         h.click("sw-target-m3")
         await h.wait_until(lambda: api.posts_to("/ops/switch/preview"), "发出预览")
         assert api.posts_to("/ops/switch/preview")[0]["target"] == "m3"
-        await h.wait_until(lambda: "策略 2" in h.text("sw-summary"), "预览摘要")
-        assert "不开仓" in h.text("sw-summary")
+        await h.wait_until(lambda: h.has("sw-summary-counts") and "策略 2" in h.text("sw-summary-counts"), "预览摘要")
+        assert "不开仓" in h.text("sw-notes")
         assert not h.enabled("sw-confirm")  # 还没选方式、没填口令
         h.click("sw-mode-close_all_first")
         h.type("sw-password", "pw-admin")

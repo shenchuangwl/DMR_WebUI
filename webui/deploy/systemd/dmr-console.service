@@ -17,6 +17,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=DMR_VAR_DIR=@WEBUI_ROOT@/var
 Environment=DMR_CONSOLE_HOST=127.0.0.1
 Environment=DMR_CONSOLE_PORT=18210
+Environment=DMR_CONSOLE_RECONNECT_TIMEOUT_S=15
 Environment=DMR_KERNEL_HOST=127.0.0.1
 Environment=DMR_KERNEL_PORT=18200
 ExecStart=@WEBUI_ROOT@/.venv-console/bin/python -m dmr_console

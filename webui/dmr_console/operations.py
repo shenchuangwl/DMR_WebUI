@@ -1,6 +1,9 @@
 """统一操作的纯逻辑（不碰 NiceGUI、不碰网络）：操作号、报文构造、席位续租节奏、恢复按钮、预览与结果的整理。
 
 报文约定见 docs/plans/M2-统一操作-测试先行计划.md 第 2 节。界面只负责把这里算好的东西画出来、把点击转成这里的报文。
+
+国际化（v3）：控制台自己的文字按当前语言（``tr``）；内核给的原因、说明、检查项原样透传。模块级常量是源文（``N_``），
+页面直接用常量（如 ``SCOPE_LABELS[scope]``）时要自己 ``tr()``。报文与判断只用代码值。
 """
 from __future__ import annotations
 
@@ -11,30 +14,31 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 from dmr_console import labels as L
+from dmr_console.i18n import N_, tr
 
 PARTIAL_RATIOS = (0.25, 0.5, 0.75)
 CLOSE_ALL_SCOPES = ("model", "all_managed")
 SWITCH_MODES = ("keep", "close_all_first")
 SWITCH_TARGETS = ("m1", "m2", "m3")
-SCOPE_LABELS = {"model": "当前模型归属的持仓", "all_managed": "全部托管持仓"}
-MODE_LABELS = {"keep": "保留原规则继续托管", "close_all_first": "先全部平仓再切换"}
+SCOPE_LABELS = {"model": N_("当前模型归属的持仓"), "all_managed": N_("全部托管持仓")}
+MODE_LABELS = {"keep": N_("保留原规则继续托管"), "close_all_first": N_("先全部平仓再切换")}
 MIN_RENEW_S = 2.0
 
 PER_POSITION_LABELS = {
-    "closed": "已平", "closed_externally": "已由外部平掉", "failed": "失败", "unknown": "未知", "skipped": "已跳过",
-    "aborted": "已中止", "timeout": "超时",
+    "closed": N_("已平"), "closed_externally": N_("已由外部平掉"), "failed": N_("失败"), "unknown": N_("未知"), "skipped": N_("已跳过"),
+    "aborted": N_("已中止"), "timeout": N_("超时"),
 }
-COUNT_LABELS = {"strategy": "策略", "takeover": "接管", "ai": "AI", "none": "无归属"}
+COUNT_LABELS = {"strategy": N_("策略"), "takeover": N_("接管"), "ai": "AI", "none": N_("无归属")}
 
 _ERROR_HINTS = {
-    "stale_version": "请重新预览后再确认",
+    "stale_version": N_("请重新预览后再确认"),
     "reauth_required": "",
     "seat_required": "",
     "not_allowed": "",
-    "seat_taken": "可用「强制接管」（需口令）",
-    "bad_credentials": "口令错误，请重新输入",
+    "seat_taken": N_("可用「强制接管」（需口令）"),
+    "bad_credentials": N_("口令错误，请重新输入"),
 }
-_ERROR_PREFIX = {"reauth_required": "需要重新输入口令", "seat_required": "需要先取得操作席位"}
+_ERROR_PREFIX = {"reauth_required": N_("需要重新输入口令"), "seat_required": N_("需要先取得操作席位")}
 
 
 # ------------------------------------------------------------------ 操作号
@@ -169,7 +173,7 @@ def position_op_payload(op_id: str, position_id: int, version: int | None) -> di
 
 
 CANCEL_TAKEOVER_MODES = ("handover", "cancel_stop")
-CANCEL_MODE_LABELS = {"handover": "保留止损并移交（转为外部，已忽略）", "cancel_stop": "撤掉系统止损"}
+CANCEL_MODE_LABELS = {"handover": N_("保留止损并移交（转为外部，已忽略）"), "cancel_stop": N_("撤掉系统止损")}
 TAKEOVER_PATHS = {"takeover": "/ops/takeover", "ignore": "/ops/ignore", "restore": "/ops/restore",
                   "cancel_takeover": "/ops/cancel_takeover", "hand_stop_to_system": "/ops/hand_stop_to_system"}
 TAKEOVER_OPS = tuple(TAKEOVER_PATHS)
@@ -225,8 +229,8 @@ def test_open_payload(op_id: str, symbol: str, side: str, notional: str) -> dict
     return {"op_id": op_id, "symbol": symbol, "side": side, "notional": notional}
 
 
-SHORT_CROSS_LABELS = {"up": "上穿", "down": "下穿"}
-LONG_TREND_LABELS = {"bullish": "看多", "bearish": "看空", "neutral": "中性", "missing": "缺失"}
+SHORT_CROSS_LABELS = {"up": N_("上穿"), "down": N_("下穿")}
+LONG_TREND_LABELS = {"bullish": N_("看多"), "bearish": N_("看空"), "neutral": N_("中性"), "missing": N_("缺失")}
 
 
 def inject_signal_payload(op_id: str, symbol: str, short_cross: str, long_trend: str) -> dict:
@@ -266,27 +270,28 @@ def status_of(payload: Any) -> str:
 
 
 def error_text(code: str, message: str) -> str:
+    """内核拒绝时给操作员看的一句话：``message`` 是内核原文（原样保留），前缀与提示按当前语言。"""
     prefix = _ERROR_PREFIX.get(code, "")
     hint = _ERROR_HINTS.get(code, "")
     if prefix:
-        return prefix + (f"：{message}" if message else "")
+        return tr("{prefix}：{message}").format(prefix=tr(prefix), message=message) if message else tr(prefix)
     if not message:
-        return f"内核拒绝了请求（{code}）"
-    return f"{message}（{hint}）" if hint else message
+        return tr("内核拒绝了请求（{code}）").format(code=code)
+    return tr("{message}（{hint}）").format(message=message, hint=tr(hint)) if hint else message
 
 
 def check_rows(result: Any) -> list[tuple[str, str, str]]:
     checks = _map(result).get("checks")
     if not isinstance(checks, list):
         return []
-    return [("通过" if _map(c).get("ok") is True else "未通过", str(_map(c).get("name", "")), str(_map(c).get("detail", "") or ""))
-            for c in checks]
+    return [(tr("通过") if _map(c).get("ok") is True else tr("未通过"), str(_map(c).get("name", "")),
+             str(_map(c).get("detail", "") or "")) for c in checks]
 
 
 def _position_line(position: Any) -> str:
     p = _map(position)
     side = L.label_of(L.SIDE_LABELS, p.get("side"))
-    return f"{p.get('symbol', '')} {side} · 数量 {p.get('qty', '')}"
+    return tr("{symbol} {side} · 数量 {qty}").format(symbol=p.get("symbol", ""), side=side, qty=p.get("qty", ""))
 
 
 @dataclass(frozen=True)
@@ -305,7 +310,8 @@ def close_all_view(result: Any) -> CloseAllView:
     return CloseAllView(
         model_version=_int(r.get("model_version")),
         included=[_position_line(p) for p in included],
-        excluded=[f"{_position_line(_map(e).get('position'))}：{_map(e).get('reason', '')}" for e in excluded],
+        excluded=[tr("{position}：{reason}").format(position=_position_line(_map(e).get("position")), reason=_map(e).get("reason", ""))
+                  for e in excluded],
         mixed=[_position_line(p) for p in mixed],
     )
 
@@ -334,7 +340,7 @@ class SwitchView:
 def switch_view(result: Any, *, target: str) -> SwitchView:
     r = _map(result)
     counts = _map(r.get("counts_by_ownership"))
-    text = "，".join(f"{L.label_of(COUNT_LABELS, k)} {v}" for k, v in counts.items()) or "无持仓"
+    text = tr("，").join(f"{L.label_of(COUNT_LABELS, k)} {v}" for k, v in counts.items()) or tr("无持仓")
     orders = r.get("open_orders")
     notes = r.get("notes")
     return SwitchView(model_version=_int(r.get("model_version")), target=target, counts_text=text,
@@ -349,20 +355,20 @@ def intent_result_text(status: str, result: Any) -> str:
     reason = _str_of(data.get("reason"))
     parts: list[str] = []
     if data.get("submitted") is False:
-        parts.append("未提交意图")
+        parts.append(tr("未提交意图"))
     elif status == "failed":
-        parts.append("被拒绝或失败")
+        parts.append(tr("被拒绝或失败"))
     elif status == "unknown":
-        parts.append("结果未知（超时未到终态）")
+        parts.append(tr("结果未知（超时未到终态）"))
     elif status == "succeeded":
-        parts.append("已完成")
+        parts.append(tr("已完成"))
     if state:
-        parts.append(f"意图状态 {state}")
-    if reason:
-        parts.append(f"原因：{reason}")
+        parts.append(tr("意图状态 {state}").format(state=state))
+    if reason:  # 拒绝原因是内核原文
+        parts.append(tr("原因：{reason}").format(reason=reason))
     if not parts:
-        parts.append(f"内核返回 {status or '无状态'}")
-    return "，".join(parts)
+        parts.append(tr("内核返回 {status}").format(status=status or tr("无状态")))
+    return tr("，").join(parts)
 
 
 def _str_of(value: Any) -> str:

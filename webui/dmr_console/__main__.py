@@ -41,6 +41,7 @@ def run_kwargs(settings: ConsoleSettings, secret: str) -> dict[str, Any]:
         "native": False,
         "dark": None,
         "storage_secret": secret,
+        "reconnect_timeout": settings.reconnect_timeout_s,
         "session_middleware_kwargs": {"session_cookie": SESSION_COOKIE, "same_site": "strict", "max_age": SESSION_MAX_AGE_S},
         "uvicorn_logging_level": "warning",
         "access_log": False,

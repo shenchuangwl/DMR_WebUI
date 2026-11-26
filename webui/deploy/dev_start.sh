@@ -10,6 +10,7 @@
 #
 # 环境变量（都可省略）：
 #   DMR_STANDIN_PORT=18220 DMR_KERNEL_PORT=18200 DMR_CONSOLE_PORT=18210   端口，1–65535 且互不相同；只绑 127.0.0.1
+#   DMR_CONSOLE_RECONNECT_TIMEOUT_S=15  浏览器断线后 NiceGUI 保留页面会话的秒数（3–60）
 #   DMR_VAR_DIR=<工程根>/var    运行期目录（相对路径按工程根解析）
 #   DMR_STANDIN_FEED=auto       替身交易所的行情源：auto（先试 Binance 公共接口，不可用则回放）| binance | replay
 #   DMR_KERNEL_SHELL=1          内核以空壳运行（T0.22 业务装配完成前的自检用；空壳没有控制接口）

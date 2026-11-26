@@ -1,0 +1,75 @@
+"""英文目录：表格（components/grids.py 的列头与 AG Grid ``localeText``、components/gridslot.py 的空态与加载中）。
+
+本区域用到的源文全部列在这里；与 ``core.py`` 重复的几条（如「毛盈亏」「混合仓」）译文必须一致，加载时会检查。
+"""
+from __future__ import annotations
+
+MESSAGES: dict[str, str | tuple[str, str]] = {
+    # ---------------------------------------------------------------- 持仓三张表
+    "合约": "Symbol",
+    "方向": "Side",
+    "状态": "Status",
+    "归属": "Ownership",
+    "数量": "Qty",
+    "开仓均价": "Avg entry price",
+    "标记价": "Mark price",
+    "浮动盈亏": "Unrealized PnL",
+    "强平价": "Liquidation price",
+    "保护": "Protection",
+    "止损价": "Stop-loss price",
+    "出场规则": "Exit rules",
+    "本地与交易所数量": "Local vs exchange qty",
+    "未确认订单": "Unconfirmed orders",
+    "平仓中": "Closing",
+    "开仓时间": "Open time",
+    "杠杆": "Leverage",
+    "待确认原因": "Pending reason",
+    "交易所止损类条件单": "Exchange stop orders",
+    "来源备注": "Origin note",
+    "标记": "Flags",
+    # ---------------------------------------------------------------- AG Grid 自带文字（localeText）
+    "暂无数据": "No rows to show",
+    "加载中…": "Loading…",
+    "按回车键排序": "Press Enter to sort",
+    "提示框": "Tooltip",
+    # ---------------------------------------------------------------- 操作日志、告警
+    "编号": "ID",
+    "时间": "Time",
+    "操作人": "Operator",
+    "操作": "Action",
+    "对象": "Target",
+    "结果": "Result",
+    "请求编号": "Request ID",
+    "操作前": "Before",
+    "操作后": "After",
+    "级别": "Level",
+    "类型": "Type",
+    "内容": "Message",
+    "外部推送": "External push",
+    # ---------------------------------------------------------------- 选币名单
+    "分数": "Score",
+    "首次入选时间": "First selected",
+    "是否已持仓": "Held",
+    "避让原因": "Avoid reason",
+    "原始代码": "Raw code",
+    "被拒收的原因": "Rejection reason",
+    # ---------------------------------------------------------------- 逐笔交易、统计
+    "平仓时间": "Close time",
+    "混合仓": "Mixed",
+    "模型": "Model",
+    "平仓均价": "Avg exit price",
+    "毛盈亏": "Gross PnL",
+    "手续费": "Fees",
+    "资金费": "Funding",
+    "净盈亏": "Net PnL",
+    "收益率": "Return",
+    "持仓时长": "Holding time",
+    "入场原因": "Entry reason",
+    "出场原因": "Exit reason",
+    "盈亏比": "Profit/loss ratio",
+    "盈利率": "Return on notional",
+    "胜率": "Win rate",
+    "笔数": "Trades",
+    # ---------------------------------------------------------------- 表格位（gridslot）
+    "（无）": "(none)",
+}

@@ -69,11 +69,14 @@ def build_console(settings: ConsoleSettings, *, api: KernelApi | None = None, cl
 
 
 def register_pages(console: ConsoleUi) -> None:
-    from dmr_console.pages import devpage, kline, login, oplog, overview, positions, settings, stats, trades, watchlist
+    from dmr_console.pages import (devpage, kline, login, oplog, overview, positions, risk, settings, stats, strategy, trades,
+                                   watchlist)
 
     login.register(console)
     overview.register(console)
     positions.register(console)
+    risk.register(console)  # v3 新增（只读）：风险中心
+    strategy.register(console)  # v3 新增（只读）：策略
     oplog.register(console)
     settings.register(console)
     watchlist.register(console)

@@ -34,6 +34,7 @@ UI_MODULES = {
     "dmr_console.pages.shell", "dmr_console.pages.devpage", "dmr_console.pages.settings", "dmr_console.pages.watchlist",
     "dmr_console.pages.trades", "dmr_console.pages.stats", "dmr_console.pages.kline",
     "dmr_console.components.gridslot", "dmr_console.components.statusbar", "dmr_console.components.opdialogs",
+    "dmr_console.components.kit", "dmr_console.pages.risk", "dmr_console.pages.strategy",  # v3（W1-B）新增界面模块
 }
 ID_READER = "dmr_console.app"  # 唯一读 app.storage.browser 的模块
 RUN_MODULE = "dmr_console.__main__"
@@ -226,7 +227,12 @@ def test_every_registered_ui_module_exists_and_really_uses_nicegui():
 def test_the_pure_logic_modules_exist_and_stay_free_of_nicegui():
     sources = collect(WEBUI / "dmr_console", "dmr_console")
     pure = {"state", "views", "fmt", "labels", "link", "client", "secret", "settings", "session", "service", "live",
-            "events", "clock", "components.grids", "components.theme", "operations", "actions", "devtools"}
+            "events", "clock", "components.grids", "components.theme", "operations", "actions", "devtools",
+            "i18n", "i18n.en_US", "prefs", "riskviews", "components.styles",
+            "analytics"}  # v3（W2-G2）新增：统计页收益分析
+    pure |= {"strategyviews"}  # v3 W2-G4：策略页与 K 线摘要栏的纯逻辑
+    pure |= {"safefmt"}  # v3 W3-fix：派生指标模块用的金额格式化（超出精度的坏数据显示「—」，不抛异常）
+    pure |= {"candlerun"}  # v3 热修（v2-#19）：K 线序列的连续段、新鲜度与加大请求的预算
     for name in pure:
         module = f"dmr_console.{name}"
         assert module in sources, module

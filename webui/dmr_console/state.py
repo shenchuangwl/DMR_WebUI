@@ -4,6 +4,9 @@
 不会让字段消失；内核给了意料之外的形状（None、数字、字符串……）也不抛异常。
 
 时间：``now_ms`` 是控制台的当前时刻（所有「多久以前」都用它算，和内核在同一台机器上）；显示用的时区由调用方给。
+
+国际化（v3）：产出的文字按当前语言（``tr``）；内核给的自由文本（原因、标签、说明）原样透传，不翻译。
+模块级常量是源文（``N_``），页面直接用常量时要自己 ``tr()``；判断一律按代码值，不比较显示文字。
 """
 from __future__ import annotations
 
@@ -14,16 +17,17 @@ from typing import Any, Mapping
 
 from dmr_console import labels as L
 from dmr_console.fmt import (DASH, fmt_age, fmt_clock, fmt_money, fmt_number, fmt_pct, fmt_remaining, fmt_span, fmt_time, sign_of)
+from dmr_console.i18n import ZH_CN, N_, current_locale, tr, trn
 from dmr_console.link import LinkStatus
 from dmr_console.operations import TAKEOVER_OPS
 
-LOST_MESSAGE = "与内核失联：请改用命令行应急入口，或直接在 Binance 处置"
-STANDIN_BANNER = "替身环境 · 非真实交易"
-LIVE_BANNER = "主网实盘：操作会动真实资金"
-READ_ONLY_REASON = "本版本只读：操作按钮在后续版本开放"
-NO_STATE_REASON = "尚未取得内核状态"
-SEAT_REASON = "需要先取得操作席位"
-NO_ANSWER_REASON = "内核没有给出这个操作的可执行状态"
+LOST_MESSAGE = N_("与内核失联：请改用命令行应急入口，或直接在 Binance 处置")
+STANDIN_BANNER = N_("替身环境 · 非真实交易")
+LIVE_BANNER = N_("主网实盘：操作会动真实资金")
+READ_ONLY_REASON = N_("本版本只读：操作按钮在后续版本开放")
+NO_STATE_REASON = N_("尚未取得内核状态")
+SEAT_REASON = N_("需要先取得操作席位")
+NO_ANSWER_REASON = N_("内核没有给出这个操作的可执行状态")
 
 HEARTBEAT_STALE_MS = 90_000
 ACCOUNT_STALE_MS = 60_000
@@ -32,33 +36,33 @@ LOW_COUNT_MARGIN = 3
 LOW_RATIO = Decimal("0.2")
 
 CHIP_LABELS = {
-    "model": "生效模型",
-    "gate": "开仓闸 · 托管",
-    "suppressions": "抑制原因",
-    "op_locks": "操作锁",
-    "env": "环境",
-    "account": "权益 / 可用保证金",
-    "unprotected": "无保护持仓",
-    "external": "外部 / 待确认",
-    "list": "选币名单",
-    "run_mode": "运行方式",
-    "stream": "数据流",
-    "reconcile": "最近对账",
-    "position_mode": "持仓模式",
-    "restrictions": "交易所限制",
-    "margin_symbols": "合约数余量",
-    "margin_daily_loss": "日亏损余量",
-    "margin_drawdown": "回撤余量",
-    "margin_trades": "开仓次数余量",
-    "margin_model_loss": "模型日亏损余量",
-    "risk": "风控状态",
-    "seat": "操作席位",
-    "heartbeat": "内核心跳",
+    "model": N_("生效模型"),
+    "gate": N_("开仓闸 · 托管"),
+    "suppressions": N_("抑制原因"),
+    "op_locks": N_("操作锁"),
+    "env": N_("环境"),
+    "account": N_("权益 / 可用保证金"),
+    "unprotected": N_("无保护持仓"),
+    "external": N_("外部 / 待确认"),
+    "list": N_("选币名单"),
+    "run_mode": N_("运行方式"),
+    "stream": N_("数据流"),
+    "reconcile": N_("最近对账"),
+    "position_mode": N_("持仓模式"),
+    "restrictions": N_("交易所限制"),
+    "margin_symbols": N_("合约数余量"),
+    "margin_daily_loss": N_("日亏损余量"),
+    "margin_drawdown": N_("回撤余量"),
+    "margin_trades": N_("开仓次数余量"),
+    "margin_model_loss": N_("模型日亏损余量"),
+    "risk": N_("风控状态"),
+    "seat": N_("操作席位"),
+    "heartbeat": N_("内核心跳"),
 }
 STATUS_BAR_FIELDS = tuple(CHIP_LABELS)
 
 OPERATION_ORDER = ("start", "stop", "partial_close", "close_all", "switch")
-SWITCH_MEANING = "切换生效模型：先预览，再确认"
+SWITCH_MEANING = N_("切换生效模型：先预览，再确认")
 
 
 # ------------------------------------------------------------------ 取值帮手（坏数据一律当作没有）
@@ -128,11 +132,11 @@ class StatusBar:
 
 
 def _chip(key: str, text: str, tone: str = "info", detail: str = "") -> Chip:
-    return Chip(key=key, label=CHIP_LABELS[key], text=text, tone=tone, detail=detail)
+    return Chip(key=key, label=tr(CHIP_LABELS[key]), text=text, tone=tone, detail=detail)
 
 
 def _unknown(key: str, detail: str = "") -> Chip:
-    return _chip(key, "未知", "unknown", detail)
+    return _chip(key, tr("未知"), "unknown", detail)
 
 
 # ------------------------------------------------------------------ 逐项
@@ -150,17 +154,17 @@ def _model_chips(state: Mapping, now_ms: int) -> list[Chip]:
     if gate is None:
         chips.append(_unknown("gate"))
     else:
-        detail = [f"模型状态版本 {model['version']}"] if _int(model.get("version")) is not None else []
-        for name, key in (("接管中", "taking_over"), ("平仓中", "closing")):
+        detail = [tr("模型状态版本 {version}").format(version=model["version"])] if _int(model.get("version")) is not None else []
+        for name, key in ((N_("接管中"), "taking_over"), (N_("平仓中"), "closing")):
             if _int(counts.get(key)) is not None:
-                detail.append(f"{name} {counts[key]}")
-        chips.append(_chip("gate", f"{L.label_of(L.GATE_LABELS, gate)} · 托管中 {DASH if managed is None else managed} 个",
-                           "ok" if gate == "running" else "info", " · ".join(detail)))
+                detail.append(f"{tr(name)} {counts[key]}")
+        text = tr("{gate} · 托管中 {managed} 个").format(gate=L.label_of(L.GATE_LABELS, gate), managed=DASH if managed is None else managed)
+        chips.append(_chip("gate", text, "ok" if gate == "running" else "info", " · ".join(detail)))
 
     suppressions = model.get("suppressions")
     if isinstance(suppressions, list):
         names = [_item_label(item, L.SUPPRESSION_LABELS) for item in suppressions]
-        chips.append(_chip("suppressions", "、".join(names) if names else "无", "warn" if names else "ok"))
+        chips.append(_chip("suppressions", tr("、").join(names) if names else tr("无"), "warn" if names else "ok"))
     else:
         chips.append(_unknown("suppressions"))
 
@@ -172,11 +176,11 @@ def _model_chips(state: Mapping, now_ms: int) -> list[Chip]:
             item = _map(item)
             parts = [_item_label(item, L.OP_LOCK_LABELS)]
             if _str(item.get("owner")):
-                parts.append(f"持有者 {item['owner']}")
+                parts.append(tr("持有者 {owner}").format(owner=item["owner"]))
             if _int(item.get("expires_ms")) is not None:
-                parts.append(f"{fmt_remaining(item['expires_ms'] - now_ms)}后到期")
-            details.append("，".join(parts))
-        chips.append(_chip("op_locks", "、".join(names) if names else "无", "warn" if names else "ok", "；".join(details)))
+                parts.append(tr("{left}后到期").format(left=fmt_remaining(item["expires_ms"] - now_ms)))
+            details.append(tr("，").join(parts))
+        chips.append(_chip("op_locks", tr("、").join(names) if names else tr("无"), "warn" if names else "ok", tr("；").join(details)))
     else:
         chips.append(_unknown("op_locks"))
 
@@ -185,14 +189,19 @@ def _model_chips(state: Mapping, now_ms: int) -> list[Chip]:
     if code is None:
         chips.append(_unknown("run_mode"))
     else:
-        label = _str(run_mode.get("label")) or L.label_of(L.RUN_MODE_LABELS, code)
-        chips.append(_chip("run_mode", label, "ok" if code == "normal" else "warn"))
+        chips.append(_chip("run_mode", _item_label(run_mode, L.RUN_MODE_LABELS), "ok" if code == "normal" else "warn"))
     return chips
 
 
 def _item_label(item: Any, table: Mapping[str, str]) -> str:
+    """代码类条目（抑制原因、操作锁、运行方式）的显示文字。内核会附带 ``label``（与本地表同一套中文）：
+    中文界面照旧优先用内核的 label（与 v2 逐字节相同）；其他语言下已知代码用本地表的译文（plan §4：代码类字段按
+    labels 映射翻译），内核的 label 只给本地表里没有的新代码兜底（原文透传）。"""
     item = _map(item)
-    return _str(item.get("label")) or L.label_of(table, item.get("code"))
+    kernel, code = _str(item.get("label")), item.get("code")
+    if kernel and (current_locale() == ZH_CN or not (isinstance(code, str) and code in table)):
+        return kernel
+    return L.label_of(table, code)
 
 
 def _env_chip(state: Mapping, env_hint: str | None) -> Chip:
@@ -213,7 +222,7 @@ def _account_chip(state: Mapping, now_ms: int) -> Chip:
     if equity is None and available is None:
         return _unknown("account")
     at_ms = _int(account.get("at_ms"))
-    detail = f"钱包余额 {fmt_money(account.get('wallet'))} USDT"
+    detail = tr("钱包余额 {wallet} USDT").format(wallet=fmt_money(account.get("wallet")))
     stale = False
     if at_ms is not None:
         detail += f" · {fmt_age(now_ms - at_ms)}"
@@ -227,11 +236,12 @@ def _count_chips(state: Mapping) -> list[Chip]:
         return [_unknown("unprotected"), _unknown("external")]
     unprotected = _int(counts.get("unprotected"))
     first = (_unknown("unprotected") if unprotected is None else
-             _chip("unprotected", str(unprotected), "danger" if unprotected > 0 else "ok", "只统计登记仓（接管中、托管中、平仓中）"))
+             _chip("unprotected", str(unprotected), "danger" if unprotected > 0 else "ok", tr("只统计登记仓（接管中、托管中、平仓中）")))
     external, pending = _int(counts.get("external")), _int(counts.get("pending"))
     if external is None and pending is None:
         return [first, _unknown("external")]
-    text = f"外部 {DASH if external is None else external} · 待确认 {DASH if pending is None else pending}"
+    text = tr("外部 {external} · 待确认 {pending}").format(external=DASH if external is None else external,
+                                                       pending=DASH if pending is None else pending)
     return [first, _chip("external", text, "warn" if (pending or 0) > 0 else "info")]
 
 
@@ -241,16 +251,17 @@ def _list_chip(state: Mapping, now_ms: int, tz: tzinfo | None = None) -> Chip:
         return _unknown("list")
     reason = _str(info.get("reason")) or ""
     if info.get("known") is False:
-        return _chip("list", f"未接入：{reason}" if reason else "未接入", "unknown")
+        return _chip("list", tr("未接入：{reason}").format(reason=reason) if reason else tr("未接入"), "unknown")
     if info.get("valid") is True:
-        parts = [f"成员 {info.get('member_count', DASH)} 个"]
+        count = info.get("member_count", DASH)
+        parts = [trn("成员 {count} 个", count).format(count=count)]
         until = _int(info.get("valid_until_ms"))
         if until is not None:
-            parts.append(f"剩余 {fmt_remaining(until - now_ms)}")
-        detail = f"有效期至 {fmt_time(until, tz)}" if until is not None else ""
-        return _chip("list", f"有效（{'，'.join(parts)}）", "ok", detail)
+            parts.append(tr("剩余 {left}").format(left=fmt_remaining(until - now_ms)))
+        detail = tr("有效期至 {time}").format(time=fmt_time(until, tz)) if until is not None else ""
+        return _chip("list", tr("有效（{parts}）").format(parts=tr("，").join(parts)), "ok", detail)
     if info.get("valid") is False:
-        return _chip("list", f"无效：{reason}" if reason else "无效", "warn")
+        return _chip("list", tr("无效：{reason}").format(reason=reason) if reason else tr("无效"), "warn")
     return _unknown("list")
 
 
@@ -261,7 +272,7 @@ def _stream_chip(state: Mapping, now_ms: int) -> Chip:
     code = stream["state"]
     text = L.label_of(L.STREAM_STATE_LABELS, code)
     if _int(stream.get("last_frame_ms")) is not None:
-        text += f" · 最后一帧 {fmt_age(now_ms - stream['last_frame_ms'])}"
+        text = tr("{state} · 最后一帧 {age}").format(state=text, age=fmt_age(now_ms - stream["last_frame_ms"]))
     tone = "ok" if code in L.STREAM_OK_STATES else "danger" if code in L.STREAM_BAD_STATES else "warn"
     return _chip("stream", text, tone)
 
@@ -272,19 +283,20 @@ def _reconcile_chip(state: Mapping, now_ms: int) -> Chip:
         return _unknown("reconcile")
     parts: list[str] = []
     statuses: list[Any] = []
-    for name, key in (("持仓", "positions"), ("挂单", "orders")):
+    for name, key in ((N_("持仓"), "positions"), (N_("挂单"), "orders")):
         side = _map(rec.get(key))
         last, status = _int(side.get("last_ms")), side.get("status")
         statuses.append(status)
-        when = "尚未对账" if last is None else fmt_age(now_ms - last)
-        parts.append(f"{name} {when}（{L.label_of(L.RECONCILE_STATUS_LABELS, status) or '未知'}）")
+        when = tr("尚未对账") if last is None else fmt_age(now_ms - last)
+        label = L.label_of(L.RECONCILE_STATUS_LABELS, status) or tr("未知")
+        parts.append(tr("{name} {when}（{status}）").format(name=tr(name), when=when, status=label))
     if any(s in L.RECONCILE_BAD_STATUSES for s in statuses):
         tone = "danger"
     elif all(s in L.RECONCILE_OK_STATUSES for s in statuses):
         tone = "ok"
     else:
         tone = "warn"
-    return _chip("reconcile", "· ".join(parts), tone)
+    return _chip("reconcile", tr("· ").join(parts), tone)
 
 
 def _mode_chips(state: Mapping) -> list[Chip]:
@@ -292,16 +304,16 @@ def _mode_chips(state: Mapping) -> list[Chip]:
     if not isinstance(mode, Mapping) or mode.get("known") is False or not isinstance(mode.get("dual_side"), bool):
         first = _unknown("position_mode")
     elif mode["dual_side"]:
-        first = _chip("position_mode", "双向持仓（对冲）", "ok")
+        first = _chip("position_mode", tr("双向持仓（对冲）"), "ok")
     else:
-        first = _chip("position_mode", "单向持仓", "danger", "系统要求对冲模式（双向持仓）")
+        first = _chip("position_mode", tr("单向持仓"), "danger", tr("系统要求对冲模式（双向持仓）"))
     restr = state.get("restrictions")
     if not isinstance(restr, Mapping) or restr.get("known") is False or not isinstance(restr.get("restricted"), bool):
         second = _unknown("restrictions")
     elif restr["restricted"]:
-        second = _chip("restrictions", "有限制", "danger")
+        second = _chip("restrictions", tr("有限制"), "danger")
     else:
-        second = _chip("restrictions", "无", "ok")
+        second = _chip("restrictions", tr("无"), "ok")
     return [first, second]
 
 
@@ -320,8 +332,9 @@ def _margin_symbols(state: Mapping) -> Chip:
     remaining = max(cap - used - reserved, 0)
     stale = limits.get("stale") is True
     tone = "danger" if remaining == 0 else "warn" if stale or remaining <= LOW_SYMBOL_MARGIN else "ok"
-    return _chip("margin_symbols", f"余 {remaining} 个（已占 {used} + 预占 {reserved} / 上限 {cap}）", tone,
-                 "持仓/挂单快照过期，按未知处理，不放行新开仓" if stale else "")
+    text = tr("余 {remaining} 个（已占 {used} + 预占 {reserved} / 上限 {cap}）").format(
+        remaining=remaining, used=used, reserved=reserved, cap=cap)
+    return _chip("margin_symbols", text, tone, tr("持仓/挂单快照过期，按未知处理，不放行新开仓") if stale else "")
 
 
 def _risk_chips(state: Mapping) -> list[Chip]:
@@ -334,7 +347,9 @@ def _risk_chips(state: Mapping) -> list[Chip]:
     if remaining is None:
         chips.append(_unknown("margin_daily_loss"))
     else:
-        text = f"余 {fmt_money(remaining)} USDT" + (f"（限额 {fmt_money(limit)}）" if limit is not None else "")
+        amount = fmt_money(remaining)
+        text = (tr("余 {amount} USDT（限额 {limit}）").format(amount=amount, limit=fmt_money(limit)) if limit is not None
+                else tr("余 {amount} USDT").format(amount=amount))
         danger = risk.get("daily_loss_tripped") is True or remaining <= 0
         chips.append(_chip("margin_daily_loss", text, "danger" if danger else "warn" if _ratio_low(remaining, limit) else "ok"))
 
@@ -342,7 +357,9 @@ def _risk_chips(state: Mapping) -> list[Chip]:
     if remaining is None:
         chips.append(_unknown("margin_drawdown"))
     else:
-        text = f"余 {fmt_pct(remaining)}" + (f"（上限 {fmt_pct(limit)}）" if limit is not None else "")
+        pct = fmt_pct(remaining)
+        text = (tr("余 {pct}（上限 {limit}）").format(pct=pct, limit=fmt_pct(limit)) if limit is not None
+                else tr("余 {pct}").format(pct=pct))
         danger = risk.get("drawdown_tripped") is True or remaining <= 0
         chips.append(_chip("margin_drawdown", text, "danger" if danger else "warn" if _ratio_low(remaining, limit) else "ok"))
 
@@ -350,29 +367,37 @@ def _risk_chips(state: Mapping) -> list[Chip]:
     if trades is None:
         chips.append(_unknown("margin_trades"))
     else:
-        chips.append(_chip("margin_trades", f"余 {trades} 次", "danger" if trades <= 0 else "warn" if trades <= LOW_COUNT_MARGIN else "ok"))
+        tone = "danger" if trades <= 0 else "warn" if trades <= LOW_COUNT_MARGIN else "ok"
+        chips.append(_chip("margin_trades", trn("余 {n} 次", trades).format(n=trades), tone))
 
     remaining = _dec(risk.get("model_loss_remaining"))
     if remaining is None:
         chips.append(_unknown("margin_model_loss"))
     else:
         danger = risk.get("model_tripped") is True or remaining <= 0
-        chips.append(_chip("margin_model_loss", f"余 {fmt_money(remaining)} USDT", "danger" if danger else "ok"))
+        chips.append(_chip("margin_model_loss", tr("余 {amount} USDT").format(amount=fmt_money(remaining)), "danger" if danger else "ok"))
 
     tripped = any(risk.get(k) is True for k in ("account_tripped", "daily_loss_tripped", "drawdown_tripped", "model_tripped"))
     reasons = [str(r) for r in risk.get("reasons", []) if r] if isinstance(risk.get("reasons"), list) else []
     missing = [str(k) for k in risk.get("limits_missing", [])] if isinstance(risk.get("limits_missing"), list) else []
-    if tripped:
-        chips.append(_chip("risk", "已触发：" + "；".join(reasons) if reasons else "已触发", "danger"))
+    if tripped:  # 触发原因是内核的自由文本，原样透传
+        chips.append(_chip("risk", tr("已触发：{reasons}").format(reasons=tr("；").join(reasons)) if reasons else tr("已触发"), "danger"))
     elif missing:
-        chips.append(_chip("risk", "未配置限额：" + "、".join(missing), "warn"))
+        chips.append(_chip("risk", tr("未配置限额：{keys}").format(keys=tr("、").join(missing)), "warn"))
     elif risk.get("stale") is True:
-        chips.append(_chip("risk", "权益快照过期，按未知处理", "warn"))
+        chips.append(_chip("risk", tr("权益快照过期，按未知处理"), "warn"))
     elif risk.get("loaded") is False:
-        chips.append(_chip("risk", "风控状态尚未加载", "warn"))
+        chips.append(_chip("risk", tr("风控状态尚未加载"), "warn"))
     else:
-        chips.append(_chip("risk", "正常", "ok"))
+        chips.append(_chip("risk", tr("正常"), "ok"))
     return chips
+
+
+def headroom_chips(state: Any) -> list[Chip]:
+    """风控余量相关的状态卡：合约数、日亏损、回撤、开仓次数、模型日亏损余量与风控状态。与状态条同一套文字、语气与阈值
+    （v3 的总览余量条与风险中心复用，见 ``riskviews.headroom_meters``）。"""
+    data = _map(state)
+    return [_margin_symbols(data), *_risk_chips(data)]
 
 
 def _seat_chip(state: Mapping, now_ms: int) -> Chip:
@@ -380,13 +405,15 @@ def _seat_chip(state: Mapping, now_ms: int) -> Chip:
     if not isinstance(seat, Mapping):
         return _unknown("seat")
     lease = _int(seat.get("lease_until_ms"))
-    left = f"（剩余 {fmt_remaining(lease - now_ms)}）" if lease is not None else ""
+    left = fmt_remaining(lease - now_ms) if lease is not None else None
     if seat.get("mine") is True:
-        return _chip("seat", f"本会话持有{left}", "ok")
+        return _chip("seat", tr("本会话持有（剩余 {left}）").format(left=left) if left is not None else tr("本会话持有"), "ok")
     holder = _str(seat.get("holder_operator")) or _str(seat.get("holder_session_id"))
     if holder:
-        return _chip("seat", f"{holder} 持有{left}", "warn", "没有席位的会话只读")
-    return _chip("seat", "无人持有", "info")
+        text = (tr("{holder} 持有（剩余 {left}）").format(holder=holder, left=left) if left is not None
+                else tr("{holder} 持有").format(holder=holder))
+        return _chip("seat", text, "warn", tr("没有席位的会话只读"))
+    return _chip("seat", tr("无人持有"), "info")
 
 
 def _heartbeat_chip(state: Mapping, now_ms: int) -> Chip:
@@ -395,9 +422,10 @@ def _heartbeat_chip(state: Mapping, now_ms: int) -> Chip:
         return _unknown("heartbeat")
     age = now_ms - beat
     version = _str(state.get("kernel_version"))
-    detail = f"内核版本 {version}" if version else ""
+    detail = tr("内核版本 {version}").format(version=version) if version else ""
     if age > HEARTBEAT_STALE_MS:
-        detail = (detail + "；" if detail else "") + f"内核心跳超过 {HEARTBEAT_STALE_MS // 1000} 秒未更新"
+        stale = tr("内核心跳超过 {seconds} 秒未更新").format(seconds=HEARTBEAT_STALE_MS // 1000)
+        detail = detail + tr("；") + stale if detail else stale
         return _chip("heartbeat", fmt_age(age), "danger", detail)
     return _chip("heartbeat", fmt_age(age), "ok", detail)
 
@@ -433,20 +461,21 @@ def build_status_bar(state: Any, link: LinkStatus, *, now_ms: int, fetched_ms: i
     if link.lost:
         detail = link.reason
         if link.lost_since_ms is not None:
-            detail += f"；已失联 {fmt_span(now_ms - link.lost_since_ms)}"
-        banners.append(Banner("lost", LOST_MESSAGE, "danger", detail))
+            detail = tr("{reason}；已失联 {span}").format(reason=detail, span=fmt_span(now_ms - link.lost_since_ms))
+        banners.append(Banner("lost", tr(LOST_MESSAGE), "danger", detail))
     env = _str(data.get("env")) or env_hint
     if data.get("standin") is True or env == "standin":
-        banners.append(Banner("standin", STANDIN_BANNER, "warn"))
+        banners.append(Banner("standin", tr(STANDIN_BANNER), "warn"))
     elif env == "mainnet_live":
-        banners.append(Banner("live", LIVE_BANNER, "danger"))
+        banners.append(Banner("live", tr(LIVE_BANNER), "danger"))
 
     if not has_data:
-        updated = "尚无数据"
+        updated = tr("尚无数据")
     elif stale:
-        updated = "失联前的数据" + (f"（更新于 {fmt_clock(fetched_ms, tz)}）" if fetched_ms is not None else "")
+        updated = (tr("失联前的数据（更新于 {time}）").format(time=fmt_clock(fetched_ms, tz)) if fetched_ms is not None
+                   else tr("失联前的数据"))
     else:
-        updated = f"更新于 {fmt_clock(fetched_ms, tz)}" if fetched_ms is not None else DASH
+        updated = tr("更新于 {time}").format(time=fmt_clock(fetched_ms, tz)) if fetched_ms is not None else DASH
     return StatusBar(banners=tuple(banners), chips=tuple(chips[key] for key in STATUS_BAR_FIELDS), has_data=has_data,
                      stale=stale, updated_text=updated)
 
@@ -458,10 +487,21 @@ class ButtonState:
     key: str
     label: str
     enabled: bool
-    reason: str  # 禁用的原因（中文）；启用时为空
+    reason: str  # 禁用的原因（当前语言；内核给的原因原样）；启用时为空
     meaning: str  # 在当前模型下的含义
     kernel_allowed: bool | None  # 内核 allowed 表怎么说；None = 没说
     kernel_reason: str = ""
+
+
+def _display_block(data: Mapping | None, link: LinkStatus, operations_enabled: bool) -> str | None:
+    """显示层的前三条禁用原因（源文）：失联 → 还没有状态 → 本版本只读；都不命中返回 None。"""
+    if link.lost:
+        return LOST_MESSAGE
+    if data is None:
+        return NO_STATE_REASON
+    if not operations_enabled:
+        return READ_ONLY_REASON
+    return None
 
 
 def _button_state(key: str, data: Mapping | None, link: LinkStatus, operations_enabled: bool) -> ButtonState:
@@ -475,22 +515,19 @@ def _button_state(key: str, data: Mapping | None, link: LinkStatus, operations_e
         kernel_reason = _str(entry.get("reason")) or ""
     else:
         kernel_allowed, kernel_reason = None, ""
-    meaning = _str(meanings.get(key)) or (SWITCH_MEANING if key == "switch" else "")
-    if link.lost:
-        reason = LOST_MESSAGE
-    elif data is None:
-        reason = NO_STATE_REASON
-    elif not operations_enabled:
-        reason = READ_ONLY_REASON
+    meaning = _str(meanings.get(key)) or (tr(SWITCH_MEANING) if key == "switch" else "")
+    blocked = _display_block(data, link, operations_enabled)
+    if blocked is not None:
+        reason = tr(blocked)
     elif kernel_allowed is None:
-        reason = NO_ANSWER_REASON
+        reason = tr(NO_ANSWER_REASON)
     elif not kernel_allowed and not (key == "start" and _map(data.get("model")).get("active") == "m3"):
-        reason = kernel_reason or "内核不允许当前执行这个操作"
+        reason = kernel_reason or tr("内核不允许当前执行这个操作")
     elif not seat_mine:
-        reason = SEAT_REASON
+        reason = tr(SEAT_REASON)
     else:
         reason = ""
-    return ButtonState(key=key, label=L.OPERATION_LABELS[key], enabled=reason == "", reason=reason, meaning=meaning,
+    return ButtonState(key=key, label=tr(L.OPERATION_LABELS[key]), enabled=reason == "", reason=reason, meaning=meaning,
                        kernel_allowed=kernel_allowed, kernel_reason=kernel_reason)
 
 
@@ -513,7 +550,7 @@ def row_action_states(state: Any, link: LinkStatus, *, operations_enabled: bool 
     return {key: _button_state(key, data, link, operations_enabled) for key in ROW_OPERATIONS}
 
 
-TAKEOVER_NEEDS_M2 = "接管只在模型 2 生效时可用（先切换到模型 2）"
+TAKEOVER_NEEDS_M2 = N_("接管只在模型 2 生效时可用（先切换到模型 2）")
 
 
 def position_action_states(state: Any, link: LinkStatus, *, operations_enabled: bool = False) -> dict[str, ButtonState]:
@@ -530,9 +567,11 @@ def position_action_states(state: Any, link: LinkStatus, *, operations_enabled: 
             out[key] = _button_state(key, data, link, operations_enabled)
             continue
         base = _button_state(key, data, link, operations_enabled)
-        if base.reason == NO_ANSWER_REASON:  # 内核没有这个键：改按显示层规则
+        # 内核没有这个键、前三条显示层原因也都没命中（即原先的 base.reason == NO_ANSWER_REASON；改按代码判断，不比较显示文字）：
+        # 改按显示层规则
+        if _display_block(data, link, operations_enabled) is None:
             seat_mine = _map(data.get("seat")).get("mine") is True if data else False
-            reason = SEAT_REASON if not seat_mine else (TAKEOVER_NEEDS_M2 if key == "takeover" and active != "m2" else "")
+            reason = tr(SEAT_REASON) if not seat_mine else (tr(TAKEOVER_NEEDS_M2) if key == "takeover" and active != "m2" else "")
             base = ButtonState(key=key, label=base.label, enabled=reason == "", reason=reason, meaning="", kernel_allowed=None)
         out[key] = base
     return out
@@ -552,7 +591,8 @@ def allowed_rows(state: Any) -> list[dict[str, str]]:
         entry = _map(allowed[key])
         ok = entry.get("allowed") is True
         rows.append({
-            "key": str(key), "label": L.OPERATION_LABELS.get(key, str(key)), "text": "可执行" if ok else "不可执行",
+            "key": str(key), "label": tr(L.OPERATION_LABELS[key]) if key in L.OPERATION_LABELS else str(key),
+            "text": tr("可执行") if ok else tr("不可执行"),
             "reason": _str(entry.get("reason")) or "", "note": _str(entry.get("note")) or "", "allowed": ok,
         })
     return rows

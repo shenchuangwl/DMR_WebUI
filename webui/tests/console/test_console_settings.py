@@ -25,6 +25,7 @@ def test_defaults_bind_loopback_18210_and_find_kernel_on_18200():
     assert s.log_dir == ROOT / "var" / "log"
     assert s.poll_interval_s == 5.0
     assert s.request_timeout_s == 3.0
+    assert s.reconnect_timeout_s == 15.0
     assert s.log_level == "INFO"
 
 
@@ -93,6 +94,8 @@ def test_var_dir_override(tmp_path):
     ("DMR_CONSOLE_POLL_S", "inf"), ("DMR_CONSOLE_POLL_S", "abc"),
     ("DMR_CONSOLE_TIMEOUT_S", "0"), ("DMR_CONSOLE_TIMEOUT_S", "0.1"), ("DMR_CONSOLE_TIMEOUT_S", "99"),
     ("DMR_CONSOLE_TIMEOUT_S", "nan"), ("DMR_CONSOLE_TIMEOUT_S", "-3"),
+    ("DMR_CONSOLE_RECONNECT_TIMEOUT_S", "0"), ("DMR_CONSOLE_RECONNECT_TIMEOUT_S", "2.9"),
+    ("DMR_CONSOLE_RECONNECT_TIMEOUT_S", "61"), ("DMR_CONSOLE_RECONNECT_TIMEOUT_S", "nan"),
 ])
 def test_intervals_have_sane_bounds(name, value):
     with pytest.raises(SettingsError, match=name):
@@ -100,8 +103,8 @@ def test_intervals_have_sane_bounds(name, value):
 
 
 def test_intervals_accept_values_inside_the_bounds():
-    s = load(DMR_CONSOLE_POLL_S="2", DMR_CONSOLE_TIMEOUT_S="1.5")
-    assert (s.poll_interval_s, s.request_timeout_s) == (2.0, 1.5)
+    s = load(DMR_CONSOLE_POLL_S="2", DMR_CONSOLE_TIMEOUT_S="1.5", DMR_CONSOLE_RECONNECT_TIMEOUT_S="12")
+    assert (s.poll_interval_s, s.request_timeout_s, s.reconnect_timeout_s) == (2.0, 1.5, 12.0)
 
 
 def test_log_level_validated_and_normalised():

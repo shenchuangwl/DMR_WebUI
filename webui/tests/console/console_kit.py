@@ -140,7 +140,7 @@ def make_trade(**over: Any) -> dict:
         "max_qty": "0.010", "open_avg": "60000", "close_avg": "61000", "open_notional": "600",
         "gross_pnl": "10", "fees": "0.5", "funding": "0.1", "net_pnl": "9.4", "entry_reason": "名单做多 BTCUSDT（分数 8.5）",
         "exit_reason": "stop", "list_snapshot_id": 3, "list_direction": "LONG", "list_score": "8.5",
-        "duration_ms": 3_600_000, "return_pct": "1.5667",
+        "duration_ms": 3_600_000, "return_pct": "0.015667",
     }
     return deep_merge(base, over)
 
