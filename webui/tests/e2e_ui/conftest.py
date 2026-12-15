@@ -23,7 +23,10 @@ sys.path.insert(0, str(WEBUI_ROOT / "tests" / "e2e_local"))
 
 from deploy_kit import KERNEL_PY, Stack, http_json, wait_until  # noqa: E402
 
-CHROME = "/data/software/chrome/opt/google/chrome/chrome"
+# 浏览器：环境变量 DMR_WEBUI_CHROME 指定的可执行文件；没指定时用开发机上的 Chrome，那里没有就用 Playwright
+# 自带的 Chromium（先执行 .venv-console/bin/python -m playwright install chromium）
+_DEV_CHROME = "/data/software/chrome/opt/google/chrome/chrome"
+CHROME = os.environ.get("DMR_WEBUI_CHROME") or (_DEV_CHROME if Path(_DEV_CHROME).is_file() else None)
 SHOTS = WEBUI_ROOT / "docs" / "acceptance"
 OPERATOR = "uitester"
 
@@ -43,8 +46,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 LIST_PATH = "/api/v1/onlycoin/live"
-FIXTURE = WEBUI_ROOT / "tests" / "fixtures" / "onlycoin_live_sample.json"
-# 假名单里让 BTCUSDT、ETHUSDT、SOLUSDT、BNBUSDT 入选（替身回放行情里有这两个合约），其余沿用录制样例的成员
+# 录制样例（不公开）在本机存在时优先用它；公开仓库里只有同结构的合成夹具
+FIXTURE = next((p for p in (WEBUI_ROOT / "tests" / "fixtures" / "onlycoin_live_sample.json",
+                            WEBUI_ROOT / "tests" / "fixtures" / "onlycoin_synthetic_sample.json") if p.exists()),
+               WEBUI_ROOT / "tests" / "fixtures" / "onlycoin_synthetic_sample.json")
+# 假名单里让 BTCUSDT、ETHUSDT、SOLUSDT、BNBUSDT 入选（替身回放行情里有这两个合约），其余沿用名单样例（录制或合成）的成员
 LIST_OVERRIDES = {"TIAUSDT": ("BTCUSDT", "LONG"), "APRUSDT": ("ETHUSDT", "SHORT"),
                   "MUBARAKUSDT": ("SOLUSDT", "LONG"), "LUMIAUSDT": ("BNBUSDT", "SHORT")}
 
@@ -54,7 +60,7 @@ def _iso(moment: datetime) -> str:
 
 
 def fake_list_body() -> bytes:
-    """录制样例，时间改成相对当前：有效期 6 小时后，成员入选时间为一小时前。"""
+    """名单样例（录制或合成），时间改成相对当前：有效期 6 小时后，成员入选时间为一小时前。"""
     body = json.loads(FIXTURE.read_text(encoding="utf-8"))
     now = datetime.now(timezone.utc)
     body["valid_until_utc"] = _iso(now + timedelta(hours=6))

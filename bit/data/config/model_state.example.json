@@ -1,0 +1,9 @@
+{
+  "_comment": "示例模板，不是运行态。复制为 model_state.json 后按需修改；model_state.json 已被 .gitignore 忽略。",
+  "_warning": "auto_open=true 表示全自动开仓，会用真实资金下单。默认保持 false，确认后再手动开启。",
+  "running_model": "ORIGINAL",
+  "claim_orphan_positions": false,
+  "auto_open": false,
+  "auto_close": true,
+  "claim_mode": "DISABLED"
+}

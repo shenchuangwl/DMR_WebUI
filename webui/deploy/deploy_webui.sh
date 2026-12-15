@@ -342,15 +342,21 @@ run_suite() {
 run_suite kernel
 run_suite console
 
+# 内核命令行：在工程根运行（-m 要求当前目录在导入路径上）；-E -s 不读 PYTHON* 环境变量和用户 site。
+# 不能用 -I：Python 3.11 起 -I 同时意味着 -P，当前目录不进导入路径，找不到 dmr_kernel。
+kernel_cli() { (cd "$WEBUI_ROOT" && "$KERNEL_PY" -E -s -B -m dmr_kernel.cli "$@"); }
+
 if [ "$START" = 1 ]; then
   CURRENT_STEP=start_stack
   unset DMR_KERNEL_SHELL
   STACK_STARTED=1
   "$SCRIPT_DIR/dev_start.sh"
   CURRENT_STEP=verify_gate
-  "$KERNEL_PY" -I -B -m dmr_kernel.cli stop >/dev/null 2>&1 || die 3 "无法确认停止开仓"
+  # 内核每次启动都把开仓闸置为「已停止」，这时再发停止会被拒绝（HTTP 409「已停止，无需再停止」）。
+  # 所以停止请求只是兜底，不看它的结果；是否已停止开仓以下面的状态查询为准。
+  kernel_cli stop >/dev/null 2>&1 || true
   status_file="$EVIDENCE_DIR/kernel-status.txt"
-  "$KERNEL_PY" -I -B -m dmr_kernel.cli status > "$status_file" 2>&1 || die 3 "内核状态查询失败"
+  kernel_cli status > "$status_file" 2>&1 || die 3 "内核状态查询失败"
   chmod 600 "$status_file"
   grep -Fq '开仓闸：已停止开仓' "$status_file" || die 3 "内核启动后未确认“已停止开仓”"
   say "内核已启动且开仓闸确认：已停止开仓"
@@ -365,7 +371,7 @@ if [ -n "$OPERATOR" ]; then
     [ "$(stat -c %a "$operator_file")" = 600 ] || die 3 "操作员口令文件权限不是 0600"
     say "操作员已存在，未覆盖口令文件：$operator_file"
   else
-    "$KERNEL_PY" -I -B -m dmr_kernel.cli create-operator --username "$OPERATOR" >/dev/null 2>&1 \
+    kernel_cli create-operator --username "$OPERATOR" >/dev/null 2>&1 \
       || die 3 "操作员创建失败；未回显口令，请检查内核日志和本机 token"
     [ -f "$operator_file" ] && [ "$(stat -c %a "$operator_file")" = 600 ] || die 3 "口令文件权限校验失败"
     say "已创建操作员；口令仅写入 0600 文件：$operator_file"

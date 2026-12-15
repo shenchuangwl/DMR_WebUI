@@ -1,0 +1,149 @@
+{
+  "_note": "合成夹具（synthetic）：字段结构与选币名单接口一致；分数、排名键、来源、版本、结构标识，以及部分成员的方向、入选时间与扫描编号均为虚构，不是任何选币服务的真实输出。",
+  "board_key": "demo",
+  "source_id": "synthetic-fixture",
+  "schema": "synthetic-list-v1",
+  "business_date": "2026-10-16",
+  "cycle_start_utc": "2026-10-16T00:00:00Z",
+  "cycle_end_utc": "2026-10-17T00:00:00Z",
+  "server_time": "2026-10-16T22:17:23Z",
+  "projection_revision": 1,
+  "as_of_scan_id": "20261016-088",
+  "last_committed_at": "2026-10-16T22:01:11Z",
+  "stale": false,
+  "dmr_executable": false,
+  "consumable_by_dmr": false,
+  "dataset_id": "synthetic",
+  "version": "synthetic-fixture-v1",
+  "updated_at_utc": "2026-10-16T22:01:11Z",
+  "valid_until_utc": "2026-10-16T22:30:00Z",
+  "valid": true,
+  "status": "live",
+  "onlycoin": [
+    {
+      "symbol": "TIAUSDT",
+      "direction": "LONG",
+      "total_score": 75.0,
+      "first_selected_at": "2026-10-16T01:15:00Z",
+      "expires_at_utc": "2026-10-16T01:30:00Z",
+      "rank_key": 0.55,
+      "scan_id": "20261016-005"
+    },
+    {
+      "symbol": "APRUSDT",
+      "direction": "SHORT",
+      "total_score": 65.0,
+      "first_selected_at": "2026-10-16T01:15:00Z",
+      "expires_at_utc": "2026-10-16T01:30:00Z",
+      "rank_key": 0.45,
+      "scan_id": "20261016-005"
+    },
+    {
+      "symbol": "MUBARAKUSDT",
+      "direction": "LONG",
+      "total_score": 85.0,
+      "first_selected_at": "2026-10-16T02:30:00Z",
+      "expires_at_utc": "2026-10-16T02:45:00Z",
+      "rank_key": 0.75,
+      "scan_id": "20261016-010"
+    },
+    {
+      "symbol": "LUMIAUSDT",
+      "direction": "SHORT",
+      "total_score": 90.0,
+      "first_selected_at": "2026-10-16T02:30:00Z",
+      "expires_at_utc": "2026-10-16T02:45:00Z",
+      "rank_key": 0.8,
+      "scan_id": "20261016-010"
+    },
+    {
+      "symbol": "PYTHUSDT",
+      "direction": "LONG",
+      "total_score": 70.0,
+      "first_selected_at": "2026-10-16T03:00:00Z",
+      "expires_at_utc": "2026-10-16T03:15:00Z",
+      "rank_key": 0.5,
+      "scan_id": "20261016-012"
+    },
+    {
+      "symbol": "ZKUSDT",
+      "direction": "LONG",
+      "total_score": 80.0,
+      "first_selected_at": "2026-10-16T03:30:00Z",
+      "expires_at_utc": "2026-10-16T03:45:00Z",
+      "rank_key": 0.6,
+      "scan_id": "20261016-014"
+    }
+  ],
+  "long": [
+    {
+      "symbol": "TIAUSDT",
+      "direction": "LONG",
+      "total_score": 75.0,
+      "first_selected_at": "2026-10-16T01:15:00Z",
+      "expires_at_utc": "2026-10-16T01:30:00Z",
+      "rank_key": 0.55,
+      "scan_id": "20261016-005"
+    },
+    {
+      "symbol": "MUBARAKUSDT",
+      "direction": "LONG",
+      "total_score": 85.0,
+      "first_selected_at": "2026-10-16T02:30:00Z",
+      "expires_at_utc": "2026-10-16T02:45:00Z",
+      "rank_key": 0.75,
+      "scan_id": "20261016-010"
+    },
+    {
+      "symbol": "PYTHUSDT",
+      "direction": "LONG",
+      "total_score": 70.0,
+      "first_selected_at": "2026-10-16T03:00:00Z",
+      "expires_at_utc": "2026-10-16T03:15:00Z",
+      "rank_key": 0.5,
+      "scan_id": "20261016-012"
+    },
+    {
+      "symbol": "ZKUSDT",
+      "direction": "LONG",
+      "total_score": 80.0,
+      "first_selected_at": "2026-10-16T03:30:00Z",
+      "expires_at_utc": "2026-10-16T03:45:00Z",
+      "rank_key": 0.6,
+      "scan_id": "20261016-014"
+    }
+  ],
+  "short": [
+    {
+      "symbol": "APRUSDT",
+      "direction": "SHORT",
+      "total_score": 65.0,
+      "first_selected_at": "2026-10-16T01:15:00Z",
+      "expires_at_utc": "2026-10-16T01:30:00Z",
+      "rank_key": 0.45,
+      "scan_id": "20261016-005"
+    },
+    {
+      "symbol": "LUMIAUSDT",
+      "direction": "SHORT",
+      "total_score": 90.0,
+      "first_selected_at": "2026-10-16T02:30:00Z",
+      "expires_at_utc": "2026-10-16T02:45:00Z",
+      "rank_key": 0.8,
+      "scan_id": "20261016-010"
+    }
+  ],
+  "symbols": [
+    "TIAUSDT",
+    "APRUSDT",
+    "MUBARAKUSDT",
+    "LUMIAUSDT",
+    "PYTHUSDT",
+    "ZKUSDT"
+  ],
+  "counts": {
+    "long": 4,
+    "short": 2,
+    "onlycoin": 6
+  }
+}

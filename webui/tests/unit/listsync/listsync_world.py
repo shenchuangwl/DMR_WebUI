@@ -8,7 +8,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "onlycoin_live_sample.json"
+_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
+# 录制样例（不公开）在本机存在时优先用它；公开仓库里只有同结构的合成夹具
+FIXTURE = next((p for p in (_FIXTURES / "onlycoin_live_sample.json", _FIXTURES / "onlycoin_synthetic_sample.json")
+                if p.exists()), _FIXTURES / "onlycoin_synthetic_sample.json")
 URL = "http://127.0.0.1:18080/api/v1/onlycoin/live"
 
 

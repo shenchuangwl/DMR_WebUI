@@ -94,6 +94,12 @@ data/runtime_state/
 /data/bit_multi/
 bit/data/**/*.json
 bit/data/**/*.csv
+# 公开的模板与回放 / 金样数据（安全缺省、公共行情 K 线，不含账户与持仓）：干净克隆里替身回放和测试要用
+!bit/data/config/model_state.example.json
+!bit/data/bit_short_term/CYS_USDT_short_term_data.csv
+!bit/data/bit_short_term/MAVIA_USDT_short_term_data.csv
+!bit/data/bit_long_term/CYS_USDT_long_term_data.csv
+!bit/data/bit_long_term/MAVIA_USDT_long_term_data.csv
 *_position_*.json
 *_state_*.json
 *_dmr_state_*.json

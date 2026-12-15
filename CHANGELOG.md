@@ -10,6 +10,23 @@
 
 ## [未发布]
 
+## [1.2.1] - 2026-12-16
+
+### 修正
+- 从 GitHub 克隆后可以直接使用。补上历次公开版本漏掉的源码与数据文件：
+  - 根目录 `data/` 包（`data/__init__.py`、`data/data_fetcher.py`）：`main.py`、`execution/order_executor.py` 等要导入它，`deploy_and_run.sh` 的文件检查也要它；
+  - 替身交易所的合约规则样例 `webui/dmr_standin/data/instruments_sample.json`（公共行情，由 `dmr_standin/tools/make_sample.py` 生成）：缺了它替身交易所起不来，内核、端到端和界面测试大量失败；
+  - 回放与金样 K 线 `bit/data/bit_short_term/`、`bit/data/bit_long_term/` 下的 CYS、MAVIA 共 4 个 CSV（公共行情；CYS 截至 9 月 19 日、MAVIA 截至 7 月 22 日，之后不再更新）：替身回放行情和算法对拍测试要用；
+  - README 要求复制的模板 `bit/data/config/model_state.example.json`（安全缺省：不自动开仓）。
+- 名单同步测试和界面测试：本机有录制的选币样例时用它，否则用新增的合成夹具 `webui/tests/fixtures/onlycoin_synthetic_sample.json`（字段结构相同，分数、排名键、来源、版本以及部分成员的方向、入选时间与扫描编号均为虚构）。录制样例仍不公开。
+- `webui/deploy/deploy_webui.sh --start` 原来在全新部署时走不完，现在可以完成部署、启动、确认开仓闸并创建操作员：
+  - 确认开仓闸、创建操作员这几步原来用 `python -I` 调内核命令行，在 Python 3.11 及以上找不到 `dmr_kernel`；改为在 webui 目录下运行（仍不读 PYTHON* 环境变量和用户 site）；
+  - 内核刚启动时开仓闸本来就是「已停止」，脚本再发停止会被内核拒绝（「已停止，无需再停止」）并因此中止部署；现在不再看停止请求的结果，以状态查询确认「已停止开仓」为准。
+- 界面测试的浏览器可用环境变量 `DMR_WEBUI_CHROME` 指定；没有指定且开发机上的 Chrome 路径不存在时，改用 Playwright 自带的 Chromium。
+
+### 其他
+- `.gitignore` 放行上述模板和 4 个 K 线文件，其余运行数据仍然忽略。
+
 ## [1.2.0] - 2026-12-16
 
 ### 新增
