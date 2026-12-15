@@ -9,9 +9,10 @@ if project_root not in sys.path:
 from bit.config.bit_short_term_config import SHORT_TERM_CONFIG
 
 class ShortTermPositionManager:
-    def __init__(self, exchange):
+    def __init__(self, exchange, config=None):
         self.exchange = exchange
-        self.config = SHORT_TERM_CONFIG
+        self.config = config if config is not None else SHORT_TERM_CONFIG
+        self._config_injected = config is not None   # 【多币种改造 BM-01】True 表示由多币种引擎传入了逐币配置
         self.position_size = self.config['position_size']
         self.stop_loss_percentage = self.config.get('stop_loss_percentage', 0.01)
         self.take_profit_percentage = self.config.get('take_profit_percentage', 0.02)

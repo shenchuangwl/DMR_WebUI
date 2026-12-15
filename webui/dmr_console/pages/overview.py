@@ -19,6 +19,7 @@ from fastapi.responses import RedirectResponse
 from nicegui import ui
 from nicegui.elements.mixins.text_element import TextElement
 
+from dmr_console import engineviews as EV
 from dmr_console import labels as L
 from dmr_console import riskviews as R
 from dmr_console.app import TITLE, ConsoleUi
@@ -115,14 +116,28 @@ def build(shell: Shell) -> None:
     with header.actions:
         shell.utility_button(tr("刷新"), shell.refresh_now, "btn-refresh").classes("dmr-ov-refresh")
 
+    engine_tiles: dict[str, kit.KpiTile] = {}
     with shell.body:
         with kit.kpi_grid(marker="ov-kpis").classes("dmr-ov-kpis"):
-            equity = kit.kpi_tile(tr("权益"), icon="o_account_balance", marker="ov-kpi-equity")
-            available = kit.kpi_tile(tr("可用保证金"), icon="o_account_balance_wallet", marker="ov-kpi-available")
-            usage = kit.kpi_tile(tr("资金利用率"), icon="o_data_usage", marker="ov-kpi-usage")
-            pnl = kit.kpi_tile(tr("未实现盈亏合计"), icon="o_show_chart", marker="ov-kpi-pnl")
-            positions = kit.kpi_tile(tr("持仓"), icon="o_layers", marker="ov-kpi-positions")
-            daily = kit.kpi_tile(tr("日亏损余量"), icon="o_shield", marker="ov-kpi-daily")
+            if EV.is_engine(controller.state, controller.env_hint):
+                # 引擎模式（§6.4）：「资金利用率」换成「总杠杆」、「日亏损余量」换成「当日开仓」，另加已用名额、引擎状态、最近一轮
+                titles = {card.key: card.title for card in EV.overview_cards(controller.state, now_ms=shell.console.clock.now_ms(),
+                                                                               tz=shell.console.tz)}
+                equity = kit.kpi_tile(tr("权益"), icon="o_account_balance", marker="ov-kpi-equity")
+                available = kit.kpi_tile(tr("可用保证金"), icon="o_account_balance_wallet", marker="ov-kpi-available")
+                engine_tiles["leverage"] = kit.kpi_tile(titles["leverage"], icon="o_speed", marker="ov-kpi-leverage")
+                pnl = kit.kpi_tile(tr("未实现盈亏合计"), icon="o_show_chart", marker="ov-kpi-pnl")
+                positions = kit.kpi_tile(tr("持仓"), icon="o_layers", marker="ov-kpi-positions")
+                for key, icon in (("opens_today", "o_add_task"), ("slots", "o_event_seat"), ("engine", "o_memory"),
+                                  ("cycle", "o_update")):
+                    engine_tiles[key] = kit.kpi_tile(titles[key], icon=icon, marker=f"ov-kpi-{key}")
+            else:
+                equity = kit.kpi_tile(tr("权益"), icon="o_account_balance", marker="ov-kpi-equity")
+                available = kit.kpi_tile(tr("可用保证金"), icon="o_account_balance_wallet", marker="ov-kpi-available")
+                usage = kit.kpi_tile(tr("资金利用率"), icon="o_data_usage", marker="ov-kpi-usage")
+                pnl = kit.kpi_tile(tr("未实现盈亏合计"), icon="o_show_chart", marker="ov-kpi-pnl")
+                positions = kit.kpi_tile(tr("持仓"), icon="o_layers", marker="ov-kpi-positions")
+                daily = kit.kpi_tile(tr("日亏损余量"), icon="o_shield", marker="ov-kpi-daily")
 
         with kit.panel(tr("统一操作"), subtitle=tr("置灰只是提示，以内核校验为准"), icon="o_tune", marker="ov-panel-ops") as ops_panel:
             ops_panel.root.classes(add="dmr-ov-ops-panel")
@@ -143,12 +158,25 @@ def build(shell: Shell) -> None:
                         meaning = ui.label("").classes("dmr-meaning").mark(f"meaning-{key}")
                         reason = ui.label("").classes("dmr-reason").mark(f"reason-{key}")
                         ops[key] = _OpView(button, meaning, reason)
+            if EV.is_engine(controller.state, controller.env_hint):
+                # 第二阶段 C-5 第 6 条：操作面板下四行操作说明（暂停新开仓、停止并清仓、紧急停止、停引擎进程）
+                with ui.column().classes("w-full gap-0").mark("ov-engine-op-notes"):
+                    for index, note in enumerate(EV.OVERVIEW_OP_NOTES, start=1):
+                        ui.label(tr(note)).classes("dmr-eng-note").mark(f"ov-engine-op-note-{index}")
 
         with ui.element("div").classes("dmr-ov-split"):
-            with kit.panel(tr("风控余量"), subtitle=tr("文字与语气同状态条"), icon="o_speed", marker="ov-panel-headroom") as headroom_panel:
-                with headroom_panel.actions:
-                    ui.link(tr("查看风险中心"), "/risk").classes("dmr-more-link").mark("ov-risk-link")
-                headroom = HeadroomList(marker="ov-headroom")
+            if EV.is_engine(controller.state, controller.env_hint):
+                # 引擎模式：原策略的日亏损、回撤、日交易次数限额不生效（KB-01），这一块只写明这一点并指向风险中心
+                with kit.panel(tr("风控余量"), icon="o_speed", marker="ov-panel-headroom") as headroom_panel:
+                    with headroom_panel.actions:
+                        ui.link(tr("查看风险中心"), "/risk").classes("dmr-more-link").mark("ov-risk-link")
+                    ui.label(tr(EV.RISK_FOOTER)).classes("dmr-eng-note").mark("ov-engine-risk-note")
+                headroom = None
+            else:
+                with kit.panel(tr("风控余量"), subtitle=tr("文字与语气同状态条"), icon="o_speed", marker="ov-panel-headroom") as headroom_panel:
+                    with headroom_panel.actions:
+                        ui.link(tr("查看风险中心"), "/risk").classes("dmr-more-link").mark("ov-risk-link")
+                    headroom = HeadroomList(marker="ov-headroom")
             with kit.panel(tr("持仓快照"), subtitle=tr("按未实现盈亏的绝对值取前 {n} 个").format(n=R.LEADERS), icon="o_view_list",
                            marker="ov-panel-positions", flush=True) as snapshot_panel:
                 with snapshot_panel.actions:
@@ -184,7 +212,26 @@ def build(shell: Shell) -> None:
         recover_message.set_text(tr("已请求重新恢复") if outcome.ok else outcome.text)
         set_kernel_lang(recover_message, not outcome.ok)  # 失败时是内核原因（前缀按当前语言）
 
+    def update_engine_kpis(state: Any) -> None:
+        """引擎模式的指标块：权益、可用保证金、持仓与缺省模式同一写法；另外五张卡片的文字由 ``EV.overview_cards`` 给出。"""
+        eq, avail = R.account(state)
+        equity_sub, available_sub, _ = account_subs(state)
+        equity.set_value(fmt_money(eq) if eq is not None else DASH, sub=equity_sub)
+        available.set_value(fmt_money(avail) if avail is not None else DASH, sub=available_sub)
+        counts = R.position_counts(state)
+        value, sub = count_texts(counts)
+        tone = R.counts_tone(counts)
+        positions.set_value(value if tone != "unknown" else DASH, sub=sub if tone != "unknown" else "",
+                            value_tone="danger" if (counts.get("unprotected") or 0) > 0 else "neutral", tone=tone)
+        for card in EV.overview_cards(state, now_ms=shell.console.clock.now_ms(), tz=shell.console.tz):
+            tile = engine_tiles.get(card.key)
+            if tile is not None:
+                tile.set_value(card.value, sub=card.sub, tone=card.tone)
+
     def update_kpis(state: Any, items: list[dict]) -> None:
+        if EV.is_engine(controller.state, controller.env_hint):
+            update_engine_kpis(state)
+            return
         eq, avail = R.account(state)
         equity_sub, available_sub, _ = account_subs(state)
         equity.set_value(fmt_money(eq) if eq is not None else DASH, sub=equity_sub)
@@ -241,7 +288,10 @@ def build(shell: Shell) -> None:
             set_kernel_lang(view.meaning, kernel_meaning(state, key))
             set_kernel_lang(view.reason, not button_state.enabled and bool(button_state.kernel_reason)
                             and button_state.reason == button_state.kernel_reason)
-        items = headroom.update(state, loaded=controller.loaded("state"))
+        if EV.is_engine(controller.state, controller.env_hint) or headroom is None:
+            items: list[dict] = []
+        else:
+            items = headroom.update(state, loaded=controller.loaded("state"))
         update_kpis(state, items)
         if rendered["state"] != controller.versions["state"]:
             rendered["state"] = controller.versions["state"]

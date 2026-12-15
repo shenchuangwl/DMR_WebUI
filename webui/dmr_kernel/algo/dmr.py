@@ -2,15 +2,16 @@
 
 来源（只读引用 DMR 源码；sha256 是该行段原文 UTF-8 的哈希，与 tests/parity/source_hashes.json 一致）：
 
-- bit/strategy/bit_short_term/data_fetcher.py:124-152  ShortTermDataFetcher.calculate_dmr（短周期，金标列 dmr_12）
-  sha256 7ae0be9da2910d6460fb110013cbc28c47d5c86edbb2aae53fd1704b2ecc879f
-- bit/strategy/bit_long_term/data_fetcher.py:124-152  LongTermDataFetcher.calculate_dmr（长周期，金标列 dmr_6；
+- bit/strategy/bit_short_term/data_fetcher.py:132-165  ShortTermDataFetcher.calculate_dmr（短周期，金标列 dmr_12）
+  sha256 0bbb1abb8beeaca57710f8eecf3bc819da10d0ef9eed69ad2115804f6114c96d
+- bit/strategy/bit_long_term/data_fetcher.py:133-166  LongTermDataFetcher.calculate_dmr（长周期，金标列 dmr_6；
   与短周期版只差注释与日志文字）
-  sha256 ee0ad4e7e02f26dc2cc037c41adc24f9e703d4b3824a466aed98f516c471a88b
+  sha256 5ef6256e44f693e2681e372957964cbd5ef5a754d13e58012e4e26be90bcce7a
 
 誊写：中价 = (高 + 低) / 2；比率 = 中价 / 前一根中价，首值（没有前一根）按原实现取 1.0；DMR = 比率的 n 期简单滚动均值 − 1。
 运算次序与原实现相同，对金标逐项误差 ≤ 1e-12（tests/parity/test_parity_dmr.py）。
 去掉了原实现的对象状态、日志、log_dmr 列（读运行日志文件）与整表就地改写：输入不被修改，只返回一列。
+2026-12-03：上面两段在 P1（BM-09）里各多了一个只在传入逐币配置时生效的分支（跳过从运行日志回填 `log_dmr` 列），DMR 的计算不变，本文件的誊写不用改。
 
 有意差异（报告 5.4）：
 

@@ -251,7 +251,8 @@ async def test_load_instruments_parses_the_exchange_filters_into_decimals():
     assert by["BTCUSDT"] == Instrument(
         symbol="BTCUSDT", base="BTC", quote="USDT", contract_type="PERPETUAL", status="TRADING",
         tick_size=D("0.10"), step_size=D("0.001"), min_qty=D("0.001"), min_notional=D("100"),
-        market_step_size=D("0.001"), market_max_qty=D("120"), onboard_ms=1569398400000)
+        market_step_size=D("0.001"), market_max_qty=D("120"), onboard_ms=1569398400000,
+        delivery_ms=4133404800000)                     # 第二阶段 K-7：deliveryDate（永续合约的缺省值，不算排定）
     assert all(isinstance(getattr(by["BTCUSDT"], f), D) for f in ("tick_size", "step_size", "min_qty", "min_notional"))
     assert by["BTCUSDT"].tradable
 

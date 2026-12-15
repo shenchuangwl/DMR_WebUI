@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from dmr_console import engineviews as EV
 from dmr_console import operations as O
 from dmr_console.client import KernelApi, KernelError, KernelUnreachable
 from dmr_console.clock import Clock
@@ -135,6 +136,10 @@ class Actions:
         try:
             if method == "PUT":
                 data = await self._api.put_config(self._controller.session.token, key, body)
+            elif path.startswith("/ops/") and EV.is_engine(getattr(self._controller, "state", None),
+                                                          getattr(self._controller, "env_hint", None)):
+                # 引擎模式的操作请求：总时限放宽到 ENGINE_OPS_TIMEOUT_S（P4-D18）。超时照旧按「失联（结果未知）」处理，操作号留着重试
+                data = await self._api.post(self._controller.session.token, path, body, timeout_s=EV.ENGINE_OPS_TIMEOUT_S)
             else:
                 data = await self._api.post(self._controller.session.token, path, body)
         except KernelUnreachable as exc:

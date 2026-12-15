@@ -12,14 +12,16 @@ from bit.config.bit_long_term_config import LONG_TERM_CONFIG
 from bit.common.time_utils import TimeInfo, TimeSource, TimePriorityManager
 
 class LongTermOrderExecutor:
-    def __init__(self, exchange, position_manager=None):
+    def __init__(self, exchange, position_manager=None, config=None, data_fetcher=None):
         # 初始化交易所对象
         self.exchange = exchange
         self.position_manager = position_manager  # 保持对 position_manager 的引用，可能其他地方需要
         # 创建数据获取器用于时间同步
-        self.data_fetcher = LongTermDataFetcher()
+        # 【多币种改造 BM-02】传入了 data_fetcher 时复用它，不再新建（少建一个交易所客户端）
+        self.data_fetcher = data_fetcher if data_fetcher is not None else LongTermDataFetcher()
         # 获取长期配置
-        self.config = LONG_TERM_CONFIG
+        self.config = config if config is not None else LONG_TERM_CONFIG
+        self._config_injected = config is not None   # 【多币种改造 BM-01】True 表示由多币种引擎传入了逐币配置
         # 获取交易对规则
         self.market_info = {}
         try:

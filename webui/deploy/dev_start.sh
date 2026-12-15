@@ -15,7 +15,11 @@
 #   DMR_STANDIN_FEED=auto       替身交易所的行情源：auto（先试 Binance 公共接口，不可用则回放）| binance | replay
 #   DMR_KERNEL_SHELL=1          内核以空壳运行（T0.22 业务装配完成前的自检用；空壳没有控制接口）
 #   DMR_DEV_START_TIMEOUT_S=60  每个进程起来并通过健康检查的最长等待
-#   其余 DMR_* 变量原样传给被启动的进程。DMR_ENV 只能是 standin；DMR_ALLOW_LIVE 会被清除。
+#   其余 DMR_* 变量原样传给被启动的进程。DMR_ENV 只能是 standin 或 engine；DMR_ALLOW_LIVE 会被清除。
+#
+# 引擎模式（DMR_ENV=engine）：不起替身交易所，只起 交易内核 → Web 控制台，地址清单里也不列替身交易所；不读、不查
+# DMR_STANDIN_PORT、DMR_STANDIN_FEED。DMR_BRIDGE_DIR（绝对路径，没设时内核用缺省的桥接目录）、DMR_BACKUP_DIR 原样传给内核。
+# 多币种引擎不由本脚本起停，它有自己的服务单元（模板 deploy/engine/dmr-engine.service）；顺序是先内核后引擎。
 #
 # 退出码：0 全部健康；1 某个进程没起来（已打印原因和日志末尾）；2 配置无效（什么都没启动）；
 #         3 停用标记 run/kernel.nosupervise 存在（应急入口写的，确认后删除它再启动）。
@@ -101,12 +105,18 @@ start_console() {
   wait_ready console health_console "$START_TIMEOUT_S" || start_failed "Web 控制台" "$LOG_DIR/console.out" "$LOG_DIR/console.log"
 }
 
-start_standin
+if [ "$DMR_STANDIN_ENABLED" = 1 ]; then
+  start_standin
+fi
 start_kernel
 start_console
 
 say ""
-say "DMR 开发环境（替身交易所，非真实交易）  var: $DMR_VAR_DIR"
+if [ "$DMR_STANDIN_ENABLED" = 1 ]; then
+  say "DMR 开发环境（替身交易所，非真实交易）  var: $DMR_VAR_DIR"
+else
+  say "DMR 引擎模式（交易由多币种引擎执行，引擎由它自己的服务单元起停，不在下表）  var: $DMR_VAR_DIR"
+fi
 print_status
 say "日志：$LOG_DIR/    进程号：$RUN_DIR/    状态：deploy/dev_status.sh    停止：deploy/dev_stop.sh"
 [ "$STATUS_OK" = 1 ]

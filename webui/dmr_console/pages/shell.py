@@ -50,6 +50,7 @@ from fastapi.responses import RedirectResponse
 from nicegui import Client, ui
 from nicegui.elements.mixins.text_element import TextElement
 
+from dmr_console import engineviews as EV
 from dmr_console import operations as O
 from dmr_console import prefs
 from dmr_console.app import LOGIN_PATH, TITLE, ConsoleUi
@@ -79,9 +80,13 @@ DEV_GROUP = "system"  # 「替身开发」排在这一组的最后
 NAV_ICONS = {"overview": "o_space_dashboard", "positions": "o_account_balance_wallet", "risk": "o_shield",
              "strategy": "o_insights", "kline": "o_candlestick_chart", "watchlist": "o_checklist", "trades": "o_receipt_long",
              "stats": "o_bar_chart", "oplog": "o_history", "settings": "o_settings", "dev": "o_construction"}
+# 引擎模式（P4，接口约定 §6.4）另有两个链接：(键, 链接文字源文, 路由, 所在的组)，各排在所在组的最后，只在引擎模式建出来。
+# 图标另放 ENGINE_NAV_ICONS：NAV_ICONS 的键被现有测试按「NAV + 替身开发」钉住（见报告 C2.md）
+ENGINE_NAV = (("orders", N_("订单成交"), "/orders", "trading"), ("tasks", N_("多币种任务"), "/tasks", "strategy"))
+ENGINE_NAV_ICONS = {"orders": "o_receipt", "tasks": "o_view_list"}
 NAV_MENU_TEXT = N_("导航菜单")  # 宽度 < 1024 时打开导航抽屉的按钮；展开的是同一组链接（不复制，.mark 仍各一份）
 NAV_LABEL = N_("主导航")
-PAGE_TITLES = {key: text for key, text, _ in NAV} | {DEV_NAV[0]: DEV_NAV[1]}
+PAGE_TITLES = {key: text for key, text, _ in NAV} | {DEV_NAV[0]: DEV_NAV[1]} | {key: text for key, text, _, _ in ENGINE_NAV}
 BRAND = N_("DMR 控制台")  # 与 labels.TITLE 相同的产品名（这里只做翻译标记）
 PART_NAMES = {"state": N_("总状态"), "positions": N_("登记持仓"), "external": N_("待确认与外部持仓"), "oplog": N_("操作日志"),
               "alerts": N_("告警")}
@@ -236,7 +241,8 @@ class Shell:
         self.locale = locale or prefs.locale_for(browser_id)
         self.updown = prefs.updown_for(browser_id)
         self.query = dict(query or {})
-        self.statusbar = StatusBarView()
+        self.engine = EV.is_engine(controller.state, controller.env_hint)  # P4：构建时按哪种模式搭（状态条字段表、导航）
+        self.statusbar = StatusBarView(engine=self.engine)
         self.body: ui.element
         self.main: ui.element
         self._utility: list[tuple[ui.button, Callable[[], bool]]] = []
@@ -271,6 +277,10 @@ class Shell:
         self._page_header: kit.PageHeader | None = None
         self._fresh_parts: tuple[str, ...] = parts
         self._client: Client | None = None
+        # 引擎模式（P4）：正文最上面那一行、链路标红的状态；运行中模式变了就整页重载（_follow_mode）
+        self._engine_notice: ui.label | None = None
+        self._engine_bad = False
+        self._mode_reload = False
 
     # ------------------------------------------------------------ 构建
 
@@ -312,6 +322,11 @@ class Shell:
             self._reconnect_notice = ui.label("").classes("dmr-reconnect-notice").mark("reconnect-notice")
             self._reconnect_notice.props["role"] = "alert"
             self.body = ui.column().classes("w-full gap-3 dmr-body")
+            if EV.is_engine(self.controller.state, self.controller.env_hint):
+                with self.body:  # 引擎失联、读不到账本时正文最上面那一行（§6.2 第 2 条）；链路正常时隐藏
+                    self._engine_notice = ui.label("").classes("dmr-eng-notice").mark("engine-notice")
+                self._engine_notice.props["role"] = "status"
+                self._engine_notice.set_visibility(False)
         # 「跳到正文」的目标是各页正文（页头在最前），跳过状态条：跳过后下一个 Tab 落在正文里的第一个控件（G5 N6）
         ui.skip_link(tr("跳到正文"), target=self.body).classes("dmr-skip-link")
 
@@ -396,6 +411,10 @@ class Shell:
                     ui.label(tr(title)).classes("dmr-nav-group-label").mark(f"nav-group-{gkey}")
                     for position, (key, text, href) in enumerate(items):
                         self._nav_link(key, text, href, group_start=index > 0 and position == 0)
+                    if self.engine:  # 引擎模式的两个页面：排在所在组的最后（缺省模式不建）
+                        for key, text, href, group in ENGINE_NAV:
+                            if group == gkey:
+                                self._nav_link(key, text, href, group_start=False)
                     if gkey == DEV_GROUP:
                         self._dev_link = self._nav_link(*DEV_NAV, group_start=False)
                         self._dev_link.set_visibility(False)
@@ -408,7 +427,7 @@ class Shell:
         active = key == self.page
         classes = "dmr-nav" + (" dmr-nav-active" if active else "") + (" dmr-nav-group-start" if group_start else "")
         with ui.link(tr(text), href).classes(classes).mark(f"nav-{key}") as link:
-            ui.icon(NAV_ICONS.get(key, "o_circle")).classes("dmr-nav-icon")
+            ui.icon(NAV_ICONS.get(key) or ENGINE_NAV_ICONS.get(key, "o_circle")).classes("dmr-nav-icon")
         # 1024–1279 图标栏的悬停提示：原生 title，由浏览器显示与关闭（WCAG 1.4.13 的用户代理例外；不另做悬停层，
         # 免得 Esc 关不掉、指针移上去就消失）。可访问名称仍取自链接文字，title 与它同字。
         link.props["title"] = tr(text)
@@ -807,6 +826,8 @@ class Shell:
             self._display("告警已读", self.mark_alerts_seen)  # 正在看告警分区（页面还连着；离开后旧页面在被回收前不再记已读）
         self._display("告警铃", self._update_bell)
         self._display("页头新鲜度", self._update_freshness)
+        self._display("引擎链路", self._update_engine_link)
+        self._display("部署模式", self._follow_mode)
 
     @staticmethod
     def _display(what: str, step: Callable[[], Any]) -> Any:
@@ -840,6 +861,35 @@ class Shell:
             self.body.classes(add="dmr-lost")
         else:
             self.body.classes(remove="dmr-lost")
+
+    def _update_engine_link(self) -> None:
+        """引擎模式（§6.2）：引擎失联或读不到账本时状态条标红、正文最上面写那句话、正文加过期样式（表格照常显示最后一次的数据）；
+        链路恢复后撤掉。缺省模式什么也不做。"""
+        if EV.is_engine(self.controller.state, self.controller.env_hint):
+            state = self.controller.state
+            bad = EV.engine_link_bad(state)
+            if bad != self._engine_bad:
+                self._engine_bad = bad
+                for element, name in ((self.statusbar.root, "dmr-eng-lost"), (self.body, "dmr-eng-stale")):
+                    if element is None:
+                        continue
+                    if bad:
+                        element.classes(add=name)
+                    else:
+                        element.classes(remove=name)
+            if self._engine_notice is not None:
+                notice = EV.engine_link_notice(state, tz=self.console.tz)
+                self._engine_notice.set_text(notice or "")
+                self._engine_notice.set_visibility(bool(notice))
+
+    def _follow_mode(self) -> None:
+        """构建时的模式（缺省 / 引擎）和现在的不一样（内核换了模式重启）：整页重载，按新模式重搭状态条和导航。只重载一次。"""
+        if self._mode_reload or self._leaving:
+            return
+        if EV.is_engine(self.controller.state, self.controller.env_hint) != self.engine:
+            self._mode_reload = True
+            log.warning("deployment mode changed (engine=%s): reloading the page", not self.engine)
+            ui.navigate.reload()
 
     def _update_seat(self) -> None:
         wanted = O.seat_actions(self.controller.state)

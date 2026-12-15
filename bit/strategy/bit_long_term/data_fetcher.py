@@ -10,15 +10,20 @@ from bit.utils.logger import setup_logger
 class LongTermDataFetcher:
     """长周期策略独立数据采集器"""
     
-    def __init__(self):
-        self.config = LONG_TERM_CONFIG
+    def __init__(self, config=None, exchange=None, logger_name=None):
+        self.config = config if config is not None else LONG_TERM_CONFIG
+        self._config_injected = config is not None   # 【多币种改造 BM-01】True 表示由多币种引擎传入了逐币配置
+        # 【多币种改造 BM-01】日志名：显式传入 logger_name 时用它；传入了逐币配置时带币种后缀；都没有时是原名
+        if logger_name is None:
+            logger_name = f"LongTermDataFetcher[{self.config['symbol']}]" if self._config_injected else 'LongTermDataFetcher'
         self.logger = setup_logger(
-            name='LongTermDataFetcher',
+            name=logger_name,
             log_file=self.config['log_config']['log_file']
         )
         
         # 初始化交易所连接
-        self.exchange = ccxt.binance({
+        # 【多币种改造 BM-02】传入了 exchange 时共用它，不再自己创建客户端
+        self.exchange = exchange if exchange is not None else ccxt.binance({
             'apiKey': self.config['api_key'],
             'secret': self.config['api_secret'],
             'sandbox': False,
@@ -36,6 +41,10 @@ class LongTermDataFetcher:
         # 设置数据保存路径
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         self.data_dir = os.path.join(project_root, 'data', 'bit_long_term')
+        # 【多币种改造 BM-01】配置里有 data_root 时（演练隔离，方案 13.8 节），CSV 写到它下面的同名子目录
+        data_root = self.config.get('data_root')
+        if data_root:
+            self.data_dir = os.path.join(data_root, 'bit_long_term')
         os.makedirs(self.data_dir, exist_ok=True)
         
         base_currency = self.symbol.split('/')[0]
@@ -140,7 +149,12 @@ class LongTermDataFetcher:
             df[f'dmr_{self.dmr_period}'] = df[f'dmr_{self.dmr_period}'].ffill().fillna(0)
 
             # 计算log_dmr_6列：使用与日志记录相同的计算方法（双时间框架升级版）
-            df = self.calculate_log_dmr_6(df)
+            # 【多币种改造 BM-09】传入了逐币配置时跳过从日志回填（多币种日志里混有别的币的值），log_dmr 列直接等于计算值。
+            # 用 getattr 读开关：离线回归用 object.__new__ 建对象、不经过构造函数，此时按未传入处理，走原路径
+            if getattr(self, '_config_injected', False):
+                df[f'log_dmr_{self.dmr_period}'] = df[f'dmr_{self.dmr_period}'].copy()
+            else:
+                df = self.calculate_log_dmr_6(df)
 
             # 获取当前最新的DMR值并输出
             current_dmr = df[f'dmr_{self.dmr_period}'].iloc[-1]

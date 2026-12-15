@@ -23,6 +23,15 @@
 停不稳就释放锁，留在旧模型的已停止。
 
 ``BulkOps(close_all, switch)``：路由层从 ``app.state.bulk_ops`` 取这一对服务。
+
+引擎模式用同文件里的 ``EngineSwitch(deps, *, close_all, bus)``（``Switch`` 的子类，装配层构造；``Switch`` 不动）。预览锁、取消、
+到期、席位变化、先平后切的外壳都是继承来的；换掉的是切换本体：内核写一条 ``switch_model`` 指令，引擎回执 ``ok`` 之后才改生效模型。
+- 目标只能是 ``m1``、``m2``。
+- 步骤：先看引擎链路（不是 ``ok`` 就直接失败，不拿锁、不写指令）→ 加「切换中」锁 → 关闸、立即重写设置文件（没有落盘就失败，
+  不写指令）→ 写指令、等回执（最长 60 秒）→ 回执 ``ok``：同一事务写新生效模型并解锁；没有回执：解锁，记 ``unknown``
+  （引擎的模型可能已经变了）；其余：留在旧模型的已停止。
+- ``keep`` 方式的确认最多同步等 2 秒，回执没到先答 ``status="running"``（报文里的生效模型、闸是当时的现值），后台做完。
+- 没拿到「切换中」锁的任务不放锁：同一次预览被确认了两次时，后到的那个只把自己记失败，不动先到的那个拿着的锁。
 """
 from __future__ import annotations
 
@@ -49,6 +58,7 @@ from dmr_kernel.core.types import (
 )
 from dmr_kernel.ledger.records import OperationRecord
 from dmr_kernel.ops.close_all import CloseAll
+from dmr_kernel.ops.close_all import EngineCloseAll  # 引擎模式；单列一行，上一行不动
 from dmr_kernel.ops.common import (
     Caller,
     OpRejected,
@@ -60,13 +70,17 @@ from dmr_kernel.ops.common import (
     jsonable_result,
     not_allowed,
     require_seat,
+    run_engine_command,
     run_protected,
     seat_required,
 )
 
+from dmr_kernel.core.configdefs import ROLE_DEVELOPER  # 引擎模式的角色判定；单列一行，上面的不动
+from dmr_kernel.ops.common import require_role  # 同上
+
 log = logging.getLogger(__name__)
 
-__all__ = ["BulkOps", "MODES", "Switch"]
+__all__ = ["BulkOps", "EngineSwitch", "MODES", "Switch"]
 
 MODES = ("keep", "close_all_first")
 MODE_LABEL = {"keep": "保留原规则继续托管", "close_all_first": "先全部平仓再切换"}
@@ -76,8 +90,8 @@ _UNKNOWN_ORDER = frozenset({OrderState.SENT_UNKNOWN, OrderState.PENDING_SEND})
 
 @dataclasses.dataclass
 class BulkOps:
-    close_all: CloseAll
-    switch: "Switch"
+    close_all: Any  # CloseAll，引擎模式是 EngineCloseAll
+    switch: Any  # Switch，引擎模式是 EngineSwitch
 
 
 @dataclasses.dataclass
@@ -422,3 +436,224 @@ class Switch:
         except CrashSignal as signal:
             self.crashed = signal
             raise
+
+
+# ---------------------------------------------------------------- 引擎模式
+
+ENGINE_MODELS = (Model.M1, Model.M2)
+ENGINE_PREVIEW_NOTES = (
+    "切换由引擎执行：内核写一条指令，引擎回执后才改生效模型",
+    "已有持仓继续按原策略管理",
+    "切换完成后开仓闸一律是已停止，需要手动启动",
+    "等引擎回执期间不能停止、不能一键全平；平掉此仓不受影响",
+)
+ENGINE_RUNNING_DETAIL = "切换进行中：正在等引擎回执，或正在等一键全平结束"
+ENGINE_MODEL_HINT = "看状态里的引擎模型；和这里不一致时再做一次切换"
+
+
+class EngineSwitch(Switch):
+    """引擎模式的模型切换：模型是引擎的，内核写一条 ``switch_model`` 指令，回执 ``ok`` 之后才改自己的生效模型。"""
+
+    def __init__(self, deps: OpsDeps, *, close_all: EngineCloseAll, bus: EventBus | None) -> None:
+        super().__init__(deps, intents=None, close_all=close_all, bus=bus, crash=None)
+
+    # ---- 三个对外入口：先判席位（本机令牌、没席位的会话照旧是 409 seat_required），再判角色（投资人 403），然后才是原流程。
+    # 角色判定排在操作号去重之前：同一个操作号换一个投资人账号重发，被拒绝而不是重放。预览也判：预览会挂「切换预览中」锁。
+
+    async def preview(self, caller: Caller, *, op_id: str, target: Any) -> dict[str, Any]:
+        self._need_session(caller)
+        require_role(caller, ROLE_DEVELOPER, what="switch_preview")
+        await self._refuse_while_rescue()  # X1 §3.8
+        return await super().preview(caller, op_id=op_id, target=target)
+
+    async def confirm(self, caller: Caller, *, op_id: str, model_version: int, mode: Any, password: str | None = None,
+                      verify: Verifier | None = None) -> tuple[OperationRecord, dict[str, Any]]:
+        self._need_session(caller)
+        require_role(caller, ROLE_DEVELOPER, what="switch_confirm")
+        await self._refuse_while_rescue()  # X1 §3.8
+        return await super().confirm(caller, op_id=op_id, model_version=model_version, mode=mode, password=password,
+                                     verify=verify)
+
+    async def cancel(self, caller: Caller, *, op_id: str) -> dict[str, Any]:
+        self._need_session(caller)
+        require_role(caller, ROLE_DEVELOPER, what="switch_cancel")
+        return await super().cancel(caller, op_id=op_id)
+
+    async def _refuse_while_rescue(self) -> None:
+        """X1 §3.8：应急平仓通道在运行（启动中、运行中、卡住）→ 409。通道开关没设（门面上没有通道对象）时什么都不做。"""
+        rescue_channel = getattr(self._deps.engine, "rescue", None)
+        if rescue_channel is not None and await rescue_channel.blocking() is not None:
+            raise not_allowed(RESCUE_SWITCH_REFUSAL)
+
+    def _target_of(self, target: Any) -> Model:
+        try:
+            model = Model(target) if isinstance(target, str) else None
+        except ValueError:
+            model = None
+        if model not in ENGINE_MODELS:
+            raise invalid("引擎模式只能在模型一、模型二之间切换")
+        if model is self._deps.modelstate.current().active_model:
+            raise invalid("目标模型就是当前生效模型，无需切换")
+        return model
+
+    async def _preview_op(self, caller: Caller, op_id: str, target: Any) -> dict[str, Any]:
+        """流程照 ``Switch._preview_op``，只换两处数据来源：持仓数按引擎持仓的来源数；没有内核自己的订单。"""
+        deps = self._deps
+        session_id = self._need_session(caller)
+        model = self._target_of(target)
+        admission = await admit(deps, caller, op_id=op_id, op_type=OperationType.SWITCH, allowed_key="switch",
+                                scope=model.value, params={"target": model.value})
+        if not admission.is_new:
+            return jsonable_result(admission.record.result or {})
+        now = deps.clock.now_ms()
+        expires = now + int(deps.config_get("switch_preview_ttl_s")) * 1000
+        try:
+            await deps.modelstate.acquire_op_lock(OpLock.SWITCH_PREVIEW, owner=f"session:{session_id}",
+                                                  expires_ms=expires)
+        except OpLockConflict as exc:
+            await finish_op(deps, op_id, OperationStatus.REJECTED, {"message": str(exc)})
+            raise not_allowed(str(exc)) from None
+        self._preview = _Preview(op_id, session_id, model, expires)
+        state = deps.modelstate.current()
+        counts = {owner.value: 0 for owner in (Ownership.STRATEGY, Ownership.TAKEOVER, Ownership.AI, Ownership.NONE)}
+        notes = list(ENGINE_PREVIEW_NOTES)
+        if not await self._count_engine_positions(counts):
+            notes.append("读不到引擎账本，持仓数未知")
+        result = {
+            "target": model.value, "model_version": state.version,
+            "current": {"active_model": state.active_model.value, "gate": state.gate.value,
+                        "suppressions": sorted(s.value for s in state.suppressions),
+                        "op_locks": sorted(lock.value for lock in state.op_locks)},
+            "counts_by_ownership": counts, "open_orders": [], "expires_ms": expires, "notes": notes}
+        result = jsonable_result(result)
+        await finish_op(deps, op_id, OperationStatus.SUCCEEDED, result)
+        return result
+
+    async def _count_engine_positions(self, counts: dict[str, int]) -> bool:
+        """把引擎持仓按来源数进 ``counts``（策略开仓记在 strategy，接管记在 takeover）。读不到账本返回假，四项保持 0。"""
+        engine = self._deps.engine
+        try:
+            if not (await engine.snapshot()).available:
+                return False
+            for record, _ in await engine.positions():
+                counts[record.ownership.value] = counts.get(record.ownership.value, 0) + 1
+        except Exception:
+            log.exception("切换预览：读引擎持仓出错，按读不到处理")
+            for key in counts:
+                counts[key] = 0
+            return False
+        return True
+
+    async def _unsettled(self) -> list[str]:
+        return []
+
+    def _payload_of(self, record: OperationRecord) -> dict[str, Any]:
+        if isinstance(record.result, dict) and "status" in record.result:
+            return jsonable_result(record.result)
+        state = self._deps.modelstate.current()  # 还在进行中：生效模型还是旧的；闸写现值（后台任务可能还没走到关闸）
+        return {"status": "running", "active_model": state.active_model.value, "gate": state.gate.value,
+                "detail": ENGINE_RUNNING_DETAIL}
+
+    async def _commit(self, caller: Caller, op_id: str, target: Model, old: Model, mode: str, per_position: Any,
+                      expected_version: int | None) -> tuple[OperationRecord, dict[str, Any]]:
+        """外壳：起后台任务做切换。``keep`` 最多同步等一小会儿（没做完先答进行中）；先平后切本来就在后台，一直等到做完。"""
+        deps = self._deps
+        tasks = deps.engine_tasks
+        tasks.spawn(op_id, self._commit_engine(caller, op_id, target, old, mode, per_position, expected_version))
+        if mode == "keep":
+            await tasks.settle(op_id)
+        else:
+            await tasks.wait(op_id)
+        record = await deps.operations.get(op_id)
+        return record, self._payload_of(record)
+
+    async def _commit_engine(self, caller: Caller, op_id: str, target: Model, old: Model, mode: str,
+                             per_position: Any, expected_version: int | None) -> None:
+        """做事的协程。只兜 ``Exception``（出错就把操作记为失败；本任务拿到了「切换中」锁才放锁）；被取消时什么都不记，
+        操作留在进行中，下次启动按回执收尾。"""
+        deps = self._deps
+        engine = deps.engine
+        locked = False  # 本任务是不是拿着「切换中」锁：没拿到的任务不放锁（锁可能是另一个确认的）
+        try:
+            # 切换不是应急操作：引擎不在时不拿「切换中」锁白等 60 秒
+            link, why = await engine.link()
+            if link != "ok":
+                await self._fail_unlocked(op_id, old, f"引擎不可达（{why}），切换指令送不到", per_position)
+                return
+            try:
+                await deps.modelstate.acquire_op_lock(OpLock.SWITCHING, owner=op_id, expected_version=expected_version)
+            except (OpLockConflict, StaleVersion) as exc:
+                await self._fail_unlocked(op_id, old, str(exc), per_position)
+                return
+            locked = True
+            await deps.modelstate.set_gate(Gate.STOPPED, reason=f"模型切换（操作 {op_id}）：先停旧模型")
+            if not await engine.writer.write_now():
+                await self._fail(op_id, old, "设置文件写不进去，切换取消，留在旧模型的已停止", per_position)
+                return
+            # 引擎发现有一轮在跑时会把这条指令留到下一次轮询，回执可能晚几秒到十几秒
+            outcome = await run_engine_command(deps, op_id=op_id, kind="switch_model", operator=caller.operator,
+                                               model=target.value)
+            if outcome.status is OperationStatus.SUCCEEDED:
+                try:
+                    await deps.modelstate.set_active_model(
+                        target, expected_version=deps.modelstate.current().version, operator=caller.operator,
+                        op_id=op_id, mode=MODE_LABEL[mode])
+                except (OpLockConflict, StaleVersion) as exc:
+                    await self._fail(op_id, old, f"{exc}；引擎已经切到 {target.value}，内核仍是 {old.value}："
+                                                 f"请在网页上再切一次到 {target.value}", per_position)
+                    return
+                self._preview = None
+                locked = False  # set_active_model 在同一个事务里把锁解了
+                wrote = bool(await engine.writer.write_now())
+                payload = {"status": "succeeded", "active_model": target.value, "gate": "stopped",
+                           "detail": f"生效模型已由 {old.value} 切换为 {target.value}（{MODE_LABEL[mode]}）；"
+                                     f"开仓闸已停止，需要手动启动",
+                           "engine": outcome.result, "settings_written": wrote}
+                await finish_op(deps, op_id, OperationStatus.SUCCEEDED, payload, per_position=per_position)
+            elif outcome.status is OperationStatus.UNKNOWN:
+                await self._release_locks()
+                locked = False
+                # 只有「等到时限没有回执」才说没收到回执（P4 §4.10）；写出指令之后的内部错误照实说出错
+                reason = (f"没有收到引擎回执，引擎的模型可能已经变了。{ENGINE_MODEL_HINT}"
+                          if outcome.ack_wait == "timeout"
+                          else f"{outcome.result['message']}。引擎的模型可能已经变了：{ENGINE_MODEL_HINT}")
+                payload = {"status": "unknown", "active_model": old.value, "gate": "stopped", "reason": reason,
+                           "engine": outcome.result}
+                await finish_op(deps, op_id, OperationStatus.UNKNOWN, payload, per_position=per_position)
+            else:
+                await self._fail(op_id, old, outcome.result["message"], per_position)
+        except Exception as exc:
+            log.exception("引擎模式的模型切换 %s 出现内部错误", op_id)
+            if locked:
+                with contextlib.suppress(Exception):
+                    await self._release_locks()
+            with contextlib.suppress(Exception):
+                state = deps.modelstate.current()  # 出错的位置不定：生效模型、闸照实写现值
+                await finish_op(deps, op_id, OperationStatus.FAILED,
+                                {"status": "failed", "active_model": state.active_model.value,
+                                 "gate": state.gate.value,
+                                 "reason": f"内部错误（{type(exc).__name__}），详情见内核日志"})
+
+    async def _fail_unlocked(self, op_id: str, old: Model, why: str, per_position: Any = None) -> None:
+        """本任务没有拿到「切换中」锁时记失败。不调 ``_fail``：它不带属主放锁，会把另一个确认拿着的「切换中」锁放掉。
+
+        「切换中」锁被拿着（同一次预览的另一个确认先拿到了）：只把本操作记失败，锁、预览、闸都不动，免得打扰那一次切换。
+        没有别的切换在进行：和 ``_fail`` 一样收场（预览作废、闸停下、留在旧模型），只是不去放「切换中」锁。"""
+        deps = self._deps
+        state = deps.modelstate.current()
+        if OpLock.SWITCHING in state.op_locks:
+            payload = {"status": "failed", "active_model": state.active_model.value, "gate": state.gate.value,
+                       "reason": f"{why}；另一个切换操作正在进行，这次确认没有执行"}
+        else:
+            with contextlib.suppress(OpLockConflict):
+                await deps.modelstate.release_op_lock(OpLock.SWITCH_PREVIEW)
+            self._preview = None
+            if deps.modelstate.current().gate is not Gate.STOPPED:
+                await deps.modelstate.set_gate(Gate.STOPPED, reason=f"切换失败（操作 {op_id}）")
+            payload = {"status": "failed", "active_model": old.value, "gate": "stopped",
+                       "reason": f"{why}，留在旧模型的已停止"}
+        await finish_op(deps, op_id, OperationStatus.FAILED, payload, per_position=per_position)
+
+
+# X1 §3.8：应急平仓通道在运行时，切换的预览、确认被拒绝（取消不拦：要能放掉预览锁）
+RESCUE_SWITCH_REFUSAL = "应急平仓通道正在运行，不能切换模型"

@@ -63,3 +63,51 @@ def webui_root() -> Path:
 @pytest.fixture
 def dmr_root() -> Path:
     return DMR_ROOT
+
+
+# ---------------------------------------------------------------- X1 §3.2 第三道保险（X1k 追加；前面的行不动）
+#
+# 内核里唯一能执行外部命令的是 ``dmr_kernel.bridge.rescue.real_systemctl_run``（``systemctl --user start --no-block
+# <通道单元>``）。P5 之后本机装着真的通道单元，P6 之后它带真实密钥：任何一条测试都不许走到它。这个夹具对每条测试自动生效，
+# 把它换成「一调就让测试失败」的函数（调的那一刻抛 ``pytest.fail``，收尾时再查一次：后台任务里吞掉的也算）。
+# 原函数作为夹具的值交出去，只给测第二道保险（环境变量）的用例用。
+# X1 §11 V11 (8)：不看 dmr_kernel 是否已经导入过，一律去导入并换掉（测试文件只在用例里导入内核也挡得住）。控制台的环境里
+# 导入不了（没有内核的依赖）就跳过；导入到一半失败时，把这一次加载进来的 dmr_kernel 各模块拿掉，控制台的进程里不留内核。
+# X1 §11 V12 (6)（X1k-2-R10）：缺的是内核的第三方依赖（控制台环境）时记下模块级标志，之后的测试不再重试导入；
+# dmr_kernel 自己的模块导入出错不记标志（下一条测试照样再试，不让一次意外关掉这道保险）。
+_KERNEL_DEPS_MISSING = False
+
+
+@pytest.fixture(autouse=True)
+def _no_real_systemctl(monkeypatch: pytest.MonkeyPatch):
+    import sys
+
+    global _KERNEL_DEPS_MISSING
+    if _KERNEL_DEPS_MISSING:
+        yield None
+        return
+    loaded_before = set(sys.modules)
+    try:
+        from dmr_kernel.bridge import rescue
+    except ImportError as exc:
+        missing = exc.name if isinstance(exc, ModuleNotFoundError) else None
+        if missing and missing != "dmr_kernel" and not missing.startswith("dmr_kernel."):
+            _KERNEL_DEPS_MISSING = True
+        for name in set(sys.modules) - loaded_before:
+            if name == "dmr_kernel" or name.startswith("dmr_kernel."):
+                sys.modules.pop(name, None)
+        yield None
+        return
+    original = rescue.real_systemctl_run
+    calls: list[tuple] = []
+
+    def refuse(*args, **kwargs):
+        calls.append((args, kwargs))
+        pytest.fail("测试走到了真的 real_systemctl_run（X1 §3.2：启动命令必须注入假的）")
+
+    refuse.calls = calls   # 故意调它的那一条用例（第三道保险本身的测试）调完清掉
+
+    monkeypatch.setattr(rescue, "real_systemctl_run", refuse)
+    yield original
+    if calls:
+        pytest.fail(f"测试走到了真的 real_systemctl_run {len(calls)} 次（X1 §3.2：启动命令必须注入假的）")

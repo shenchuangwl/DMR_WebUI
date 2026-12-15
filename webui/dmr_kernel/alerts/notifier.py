@@ -156,6 +156,11 @@ class Notifier:
                 return
             await asyncio.gather(*pending, return_exceptions=True)
 
+    async def settle(self) -> None:
+        """等队列里已有的告警落账、发布（第二阶段 K-6 ⓪：引擎监视写告警水位文件之前调）。**不等**对外发送与重试
+        （``flush()`` 会等，渠道不通时可能很久）。没有 start 时就地处理。缺省模式不调用它。"""
+        await self._settle_queue()
+
     async def recent(self, limit: int = 100) -> list[AlertRecord]:
         """最近的告警，新的在前。"""
         return await self._ledger.read(repo_alerts.recent, limit)

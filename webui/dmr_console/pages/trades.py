@@ -12,6 +12,7 @@ from fastapi.responses import RedirectResponse
 from nicegui import ui
 
 from dmr_console import analytics as A
+from dmr_console import engineviews as EV
 from dmr_console import labels as L
 from dmr_console import tradeviews as T
 from dmr_console.app import TITLE, ConsoleUi
@@ -114,16 +115,28 @@ def build(shell: Shell) -> None:
             shown_hint = ui.label("").classes("dmr-trades-sum__hint").mark("trades-shown-hint")
         shown_hint.set_visibility(False)
 
-        with kit.panel(flush=True, marker="trades-table") as table_panel:
-            table_panel.root.classes("dmr-trades-table")
-            slot = GridSlot("trades-grid", "trades-empty", trade_grid_options, empty_text=EMPTY_TEXT)
+        if EV.is_engine(controller.state, controller.env_hint):
+            # 引擎模式（§6.4 /trades）：表上方一行说明「（估）」；行由 EV.trade_rows 生成，列定义不变
+            ui.label(tr(EV.TRADES_ESTIMATE_NOTE)).classes("dmr-eng-note").mark("trades-estimate-note")
+            with kit.panel(flush=True, marker="trades-table") as table_panel:
+                table_panel.root.classes("dmr-trades-table")
+                slot = GridSlot("trades-grid", "trades-empty", EV.engine_trade_grid_options, empty_text=EMPTY_TEXT)
+            # 第二阶段 C-5 第 5 条：表下注明手续费、资金费的「—」是还不知道，不是 0
+            ui.label(tr(EV.TRADES_COST_NOTE)).classes("dmr-eng-note").mark("trades-cost-note")
+        else:
+            with kit.panel(flush=True, marker="trades-table") as table_panel:
+                table_panel.root.classes("dmr-trades-table")
+                slot = GridSlot("trades-grid", "trades-empty", trade_grid_options, empty_text=EMPTY_TEXT)
 
     def update() -> None:
         error.set_text(tr("逐笔交易：{error}").format(error=controller.errors["trades"]) if "trades" in controller.errors else "")
         if rendered["trades"] == controller.versions["trades"]:
             return
         rendered["trades"] = controller.versions["trades"]
-        rows = T.trade_rows(controller.trades, tz=tz)
+        if EV.is_engine(controller.state, controller.env_hint):
+            rows = EV.trade_rows(controller.trades, tz=tz)  # 引擎模式：估算的净盈亏带「（估）」，平仓原因未知时显示引擎原值
+        else:
+            rows = T.trade_rows(controller.trades, tz=tz)
         loaded = controller.loaded("trades")
         total = controller.trades.get("total") if isinstance(controller.trades, dict) else None
         truncated = isinstance(total, int) and not isinstance(total, bool) and total > len(rows)

@@ -103,6 +103,15 @@ class EmergencyDeps:
     term_wait_s: float = TERM_WAIT_S
     kill_wait_s: float = KILL_WAIT_S
     settle_wait_s: float = SETTLE_WAIT_S
+    # P4 §5.4、§13 M2：引擎模式的流程（cli/emergency/engine.py）才用下面五项，缺省模式的流程不读它们
+    kernel_transport: Callable[[Settings], object] | None = None   # 问内核用的传输（cli.client 的 Transport）；None = 真的 HTTP，各 3 秒超时
+    op_id_factory: Callable[[], str] | None = None              # None = emg-<UTC 年月日时分秒>-<8 位随机十六进制>
+    engine_now_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000   # 和引擎、设置文件比的墙钟
+    wait_s: float = 120.0                                       # --wait
+    send_anyway: bool = False                                   # --send-anyway
+    # X1 §4：应急平仓通道的启动命令。None = 只有 allow_real_commands 为真才用真的（cli/main.py 只在真的用进程环境时置真）
+    run_command: Callable | None = None
+    allow_real_commands: bool = False
 
 
 class _StandinTokenError(Exception):
@@ -367,6 +376,10 @@ async def _session(adapter: ExchangeAdapter, cap: WriteCapability, deps: Emergen
 
 
 def run_emergency_close(settings: Settings, *, yes: bool, out: TextIO, err: TextIO, deps: EmergencyDeps) -> int:
+    if settings.engine_mode:  # 引擎模式：转给引擎流程（P4 §5.3；不碰替身交易所）。必须排在任何副作用之前
+        from dmr_kernel.cli.emergency import engine
+
+        return engine.run(settings, yes=yes, out=out, err=err, deps=deps)
     log = _Log(settings.log_dir / "emergency.log", out, err)
     sleep = deps.sleep or time.sleep
     mono = deps.monotonic or time.monotonic

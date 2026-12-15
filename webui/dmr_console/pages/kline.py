@@ -35,6 +35,7 @@ from fastapi.responses import RedirectResponse
 from nicegui import ui
 
 from dmr_console import candlerun as K
+from dmr_console import engineviews as EV
 from dmr_console import strategyviews as S
 from dmr_console import tradeviews as T
 from dmr_console.app import TITLE, ConsoleUi
@@ -151,7 +152,13 @@ def build(shell: Shell) -> None:
     # gap：已显示的「为什么不足要的根数」是哪一种（None = 没显示）
     rendered: dict = {"candles": -1, "query": None, "fetched": None, "side": None, "quick": None, "latest": None, "tf": None,
                       "stale": "", "settled": False, "gap": None}
-    remembered = controller.candles_query
+    if EV.is_engine(controller.state, controller.env_hint):
+        # 引擎模式（§6.4 /kline）：周期只有设置里的短周期、长周期；记住的周期不是其中之一时进页取短周期
+        remembered = controller.kline_query()
+        engine_frames = dict(EV.kline_timeframes(controller.state))
+    else:
+        remembered = controller.candles_query
+        engine_frames = None
     quick_buttons: list[ui.button] = []
 
     header = shell.page_header(tr("K 线"), tr(SUBTITLE), parts=(*PARTS, "candles"), icon="o_candlestick_chart")
@@ -168,7 +175,10 @@ def build(shell: Shell) -> None:
         await shell._tick()  # noqa: SLF001 - 同一个外壳，拉完立刻重画
 
     async def first_load() -> None:
-        await controller.refresh_candles()
+        if EV.is_engine(controller.state, controller.env_hint):
+            await controller.refresh_candles(dict(remembered))  # 引擎模式：进页的周期可能换成了短周期
+        else:
+            await controller.refresh_candles()
         rendered["settled"] = True
 
     async def refresh() -> None:
@@ -190,9 +200,15 @@ def build(shell: Shell) -> None:
             with ui.element("div").classes("dmr-kline-toolbar__fields"):
                 symbol = ui.input(tr("合约"), value=str(remembered.get("symbol", "BTCUSDT"))).props("dense").classes(
                     "dmr-w-symbol").mark("kline-symbol")
-                timeframe = ui.select({key: tr(text) for key, text in TIMEFRAMES.items()},
-                                      value=remembered.get("tf") if remembered.get("tf") in TIMEFRAMES else "15m",
-                                      label=tr("周期")).props("dense").classes("dmr-kline-tf").mark("kline-tf")
+                if EV.is_engine(controller.state, controller.env_hint):
+                    # 两个周期按钮：设置里的短周期、长周期（标题带「短周期」「长周期」）；设置还没写给引擎时只有记住的那个
+                    choices = engine_frames or {remembered.get("tf"): str(remembered.get("tf"))}
+                    timeframe = ui.select(choices, value=remembered.get("tf") if remembered.get("tf") in choices else next(iter(choices)),
+                                          label=tr("周期")).props("dense").classes("dmr-kline-tf").mark("kline-tf")
+                else:
+                    timeframe = ui.select({key: tr(text) for key, text in TIMEFRAMES.items()},
+                                          value=remembered.get("tf") if remembered.get("tf") in TIMEFRAMES else "15m",
+                                          label=tr("周期")).props("dense").classes("dmr-kline-tf").mark("kline-tf")
                 shell.utility_button(tr("查看"), load, "btn-kline-load").props(remove="flat dense").props(
                     "outline color=dmr-action-text")  # 次要
             with ui.element("div").classes("dmr-kline-quick").mark("kline-quick") as quick:
@@ -207,6 +223,10 @@ def build(shell: Shell) -> None:
         stale.set_visibility(False)
         gap = ui.label("").classes("dmr-reason").mark("kline-gap")  # 平常的说明；没补到时加上警示样式
         gap.set_visibility(False)
+        no_dmr: ui.label | None = None
+        if EV.is_engine(controller.state, controller.env_hint):  # 引擎模式：DMR 全是空时副图处写明（值是引擎每轮记下的原值）
+            no_dmr = ui.label(tr(EV.KLINE_NO_DMR)).classes("dmr-eng-note").mark("kline-no-dmr")
+            no_dmr.set_visibility(False)
         with ui.element("div").classes("dmr-kline-layout"):
             with kit.panel(" ", icon="o_candlestick_chart", marker="kline-chart-panel", flush=True) as chart_panel:
                 holder = ui.column().classes("w-full gap-1 dmr-kline-holder")
@@ -246,6 +266,8 @@ def build(shell: Shell) -> None:
 
     def current_tf() -> str:
         code = shown_query().get("tf")
+        if EV.is_engine(controller.state, controller.env_hint):
+            return dict(EV.kline_timeframes(controller.state)).get(code) or str(code or "")
         return tr(TIMEFRAMES[code]) if code in TIMEFRAMES else str(code or "")
 
     def query_key() -> tuple[str, object]:
@@ -378,7 +400,11 @@ def build(shell: Shell) -> None:
 
     def update_stale() -> None:
         """所示最新一根已经落后（内核补不了）就如实说出来；不落后时隐藏。"""
-        late = rendered["settled"] and K.behind(rendered["latest"], rendered["tf"], shell.console.clock.now_ms())
+        if EV.is_engine(controller.state, controller.env_hint):  # 引擎模式的周期（30m、2h……）按引擎的周期表判断（C1-R5）
+            late = rendered["settled"] and K.behind(rendered["latest"], rendered["tf"], shell.console.clock.now_ms(),
+                                                    periods=EV.ENGINE_PERIOD_MS)
+        else:
+            late = rendered["settled"] and K.behind(rendered["latest"], rendered["tf"], shell.console.clock.now_ms())
         text = tr(STALE_TEXT).format(time=fmt_minute(rendered["latest"], tz)) if late else ""
         if rendered["stale"] != text:
             rendered["stale"] = text
@@ -405,6 +431,8 @@ def build(shell: Shell) -> None:
             draw()
         update_stale()
         update_gap()
+        if no_dmr is not None:
+            no_dmr.set_visibility(controller.loaded("candles") and bool(controller.candles) and EV.dmr_all_null(controller.candles))
         side = (controller.versions["positions"], controller.versions["external"], rendered["query"])
         if rendered["side"] != side:
             rendered["side"] = side

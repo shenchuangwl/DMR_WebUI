@@ -16,6 +16,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable
+from collections.abc import Mapping  # 读内核答复里的角色用；单列一行，上一行不动
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import tzinfo
@@ -45,6 +46,9 @@ PASSWORD_BYTES = 32  # secrets.token_urlsafe(32)：43 个 URL 安全字符，256
 FILE_MODE = 0o600
 DIR_MODE = 0o700
 _TOKEN_RE = re.compile(r"[\x21-\x7e]+")  # 令牌是一行可见的 ASCII（内核写的是 token_urlsafe）；别的内容放进请求头会出错
+
+# 引擎模式的两种角色（create-operator --role）。和内核（core.configdefs）的写法一致；命令行不导入内核的包，这里各写一份
+ROLE_LABELS = {"developer": "项目总开发师", "investor": "投资人"}
 
 EMERGENCY_HINT = ("内核不可用时的命令行应急入口（T1.7）：python -m dmr_kernel.cli emergency close"
                   "（停内核、逐仓确认后平掉全账户持仓）；也可以直接在 Binance 处置。")
@@ -198,8 +202,20 @@ def _discard_quietly(path: Path) -> None:
         os.unlink(path)
 
 
-def run_create_operator(ctx: CommandContext, username: str, password_file: Path | None) -> int:
-    """``username`` 已由调用方校验过（``USERNAME_RE``）。``password_file`` 缺省时用 ``var/operators/<名>.password``。"""
+def _role_line(role: str, answer: object) -> str:
+    """给了 ``--role`` 时成功输出的第二行：内核答复里的角色和所给的一样才算生效。"""
+    answered = answer.get("role") if isinstance(answer, Mapping) else None
+    if answered == role:
+        return f"角色：{ROLE_LABELS.get(role, role)}（{role}）"
+    if isinstance(answered, str) and answered:
+        return f"内核不在引擎模式，角色没有生效（账号角色是 {answered[:32]}）"
+    return f"内核的答复里读不到账号的角色，不能确认 {role} 是否生效"
+
+
+def run_create_operator(ctx: CommandContext, username: str, password_file: Path | None,
+                        role: str | None = None) -> int:
+    """``username`` 已由调用方校验过（``USERNAME_RE``）。``password_file`` 缺省时用 ``var/operators/<名>.password``。
+    ``role``：引擎模式的角色（``developer`` / ``investor``）；给了才放进请求体，没给时请求体和输出同以前一样。"""
     custom = password_file is not None
     # 终端上打印的路径一律是绝对路径：操作者可以原样拿去用，不依赖当前所在目录（不解析符号链接，只规整 ..）
     path = Path(os.path.abspath(password_file if custom else default_password_path(ctx.settings, username)))
@@ -216,8 +232,11 @@ def run_create_operator(ctx: CommandContext, username: str, password_file: Path 
         _say(ctx.err, [f"无法创建口令文件：{path}（{exc.strerror or type(exc).__name__}）", "没有向内核发送任何请求。"])
         return EXIT_FAILED
 
+    payload = {"username": username, "password": password}
+    if role is not None:
+        payload["role"] = role
     try:
-        ctx.client.post("/operators", {"username": username, "password": password})
+        answer = ctx.client.post("/operators", payload)
     except KernelError as exc:
         lines = _refusal_lines(ctx.settings, exc)
         _say(ctx.err, ["创建失败：" + lines[0], *lines[1:], _discard(path)])
@@ -235,6 +254,9 @@ def run_create_operator(ctx: CommandContext, username: str, password_file: Path 
     except BaseException:  # 没预料到的错误：请求大概率根本没发出去，别留下没人用的口令
         _discard_quietly(path)
         raise
-    _say(ctx.out, [f"操作员 {username} 已创建。", f"口令文件：{path}（权限 0600；口令在其中单独一行）",
-                   "请取出口令妥善保管：内核只保存口令的哈希，口令丢了无法找回。"])
+    lines = [f"操作员 {username} 已创建。", f"口令文件：{path}（权限 0600；口令在其中单独一行）",
+             "请取出口令妥善保管：内核只保存口令的哈希，口令丢了无法找回。"]
+    if role is not None:
+        lines.insert(1, _role_line(role, answer))
+    _say(ctx.out, lines)
     return EXIT_OK

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
+from datetime import timezone  # 第二阶段 K-7：拒收原因里的 UTC 时间；单列一行，上一行不动
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Protocol
 
@@ -94,6 +95,14 @@ def _parse_utc_ms(text: Any) -> int | None:
     if parsed.tzinfo is None:
         return None
     return int(parsed.timestamp() * 1000)
+
+
+def _utc_minute(ms: Any) -> str:
+    """毫秒时间戳 → ``YYYY-MM-DD HH:MM``（UTC）；换算不了给「时间未知」。第二阶段 K-7 的拒收原因用。"""
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "时间未知"
 
 
 class ListSync:
@@ -250,8 +259,11 @@ class ListSync:
                 instrument = self._rules.lookup_list_code(code)
                 if instrument is None:
                     known = self._rules.get(code)
-                    problem = ("交易所合约清单里查不到" if known is None else
-                               f"非交易状态（{known.status}/{known.contract_type}/{known.quote}）")
+                    if known is not None and known.tradable and known.delivery_scheduled:   # 第二阶段 K-7（WP-14）
+                        problem = f"已排定下架/交割：{_utc_minute(known.delivery_ms)}"
+                    else:
+                        problem = ("交易所合约清单里查不到" if known is None else
+                                   f"非交易状态（{known.status}/{known.contract_type}/{known.quote}）")
             if problem:
                 out.rejected.append((code, problem))
             else:

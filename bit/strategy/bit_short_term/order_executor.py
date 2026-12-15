@@ -12,14 +12,16 @@ from bit.config.bit_short_term_config import SHORT_TERM_CONFIG
 from bit.common.time_utils import TimeInfo, TimeSource, TimePriorityManager
 
 class ShortTermOrderExecutor:
-    def __init__(self, exchange, position_manager=None):
+    def __init__(self, exchange, position_manager=None, config=None, data_fetcher=None):
         # 初始化交易所对象
         self.exchange = exchange
         self.position_manager = position_manager  # 保持对 position_manager 的引用，可能其他地方需要
         # 创建数据获取器用于时间同步
-        self.data_fetcher = ShortTermDataFetcher()
+        # 【多币种改造 BM-02】传入 data_fetcher 时复用它，不再多建一个取数对象（交易所客户端）；不传时照原样新建
+        self.data_fetcher = data_fetcher if data_fetcher is not None else ShortTermDataFetcher()
         # 获取短期配置
-        self.config = SHORT_TERM_CONFIG
+        self.config = config if config is not None else SHORT_TERM_CONFIG
+        self._config_injected = config is not None   # 【多币种改造 BM-01】True 表示由多币种引擎传入了逐币配置
         # 获取交易对规则
         self.market_info = {}
         try:

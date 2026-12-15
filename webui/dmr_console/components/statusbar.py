@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from nicegui import ui
 from nicegui.elements.mixins.text_element import TextElement
 
+from dmr_console import engineviews as EV
 from dmr_console.components.theme import BANNER_ICONS, tone_class, tone_icon
 from dmr_console.i18n import N_, tr, trn
 from dmr_console.state import CHIP_LABELS, STATUS_BAR_FIELDS, Banner, Chip, StatusBar
@@ -46,6 +47,11 @@ SEAT_GROUP = "account"  # 外壳的席位条放进这一组，排在本组卡片
 # 主要项：每组回答「能不能操作、有没有风险」的那一两项；收起时始终显示
 PRIMARY_CHIPS = frozenset({"model", "gate", "unprotected", "risk", "stream", "heartbeat", "account", "seat"})
 ENV_BANNERS = frozenset({"standin", "live"})  # 环境类横幅：放进环境徽标容器
+# 引擎模式（P4，接口约定 §6.2）的环境类横幅：演练 / 真实 / 模式未知，同样放进环境徽标容器（缺省模式下不会出现这三个键）
+# 登录页（§6.4 /login）：登录前只有 /health.env，知道是引擎模式、还不知道演练还是真实，徽标只写这一句（色调同「模式未知」）
+ENGINE_LOGIN_BANNER = "engine_env"
+ENGINE_LOGIN_TEXT = N_("引擎模式：登录后显示演练还是真实交易")
+ENGINE_ENV_BANNERS = frozenset(EV.ENGINE_ENV_BANNER_KEYS) | {ENGINE_LOGIN_BANNER}
 ATTENTION_TONES = frozenset({"warn", "danger"})
 TONE_RANK = {"ok": 0, "info": 0, "unknown": 2, "warn": 3, "danger": 4}  # 「提示」不是问题：摘要里与「正常」同级
 
@@ -71,14 +77,23 @@ class GroupSummary:
     hidden: int  # 收起时藏起来的项数（非主要、非需关注）
 
 
-def group_summary(chips: list[Chip], *, has_data: bool) -> GroupSummary:
-    """一组的摘要：最差色调（危险 > 警示 > 未知 > 正常；「提示」按正常算）、需关注项数、收起时藏起来的项数。"""
+def engine_chip_groups() -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    """引擎模式（P4，接口约定 §6.3）的分组：组键、组标题与缺省模式相同（``CHIP_GROUPS``），字段取
+    ``engineviews.ENGINE_STATUS_BAR_FIELDS``，归组取 ``ENGINE_CHIP_GROUP_OF``；没登记组的字段同样放进最后一组。"""
+    last = CHIP_GROUPS[-1][0]
+    return tuple((key, title, tuple(f for f in EV.ENGINE_STATUS_BAR_FIELDS if EV.ENGINE_CHIP_GROUP_OF.get(f, last) == key))
+                 for key, title in CHIP_GROUPS)
+
+
+def group_summary(chips: list[Chip], *, has_data: bool, primary: frozenset[str] = PRIMARY_CHIPS) -> GroupSummary:
+    """一组的摘要：最差色调（危险 > 警示 > 未知 > 正常；「提示」按正常算）、需关注项数、收起时藏起来的项数。
+    ``primary``：收起时始终显示的主要项（缺省模式 ``PRIMARY_CHIPS``；引擎模式 ``engineviews.ENGINE_PRIMARY_CHIPS``）。"""
     if not chips:
         return GroupSummary("unknown", 0, 0)
     worst = max(chips, key=lambda c: TONE_RANK.get(c.tone, TONE_RANK["unknown"])).tone
     worst = "ok" if worst == "info" else worst  # 只有提示与正常时，摘要显示「正常」
     attention = sum(1 for c in chips if needs_attention(c, has_data=has_data))
-    hidden = sum(1 for c in chips if c.key not in PRIMARY_CHIPS and not needs_attention(c, has_data=has_data))
+    hidden = sum(1 for c in chips if c.key not in primary and not needs_attention(c, has_data=has_data))
     return GroupSummary(worst if worst in TONE_RANK else "unknown", attention, hidden)
 
 
@@ -117,7 +132,19 @@ class _GroupView:
 
 
 class StatusBarView:
-    def __init__(self) -> None:
+    def __init__(self, *, engine: bool = False) -> None:
+        """``engine``：构建时按引擎模式的字段表（P4，接口约定 §6.3；外壳按 ``engineviews.is_engine`` 决定）。缺省是原来的 22 项。"""
+        if engine:
+            self._labels: dict[str, str] = dict(EV.ENGINE_CHIP_LABELS)
+            self._group_of: dict[str, str] = dict(EV.ENGINE_CHIP_GROUP_OF)
+            self._primary: frozenset[str] = EV.ENGINE_PRIMARY_CHIPS
+            self._layout = engine_chip_groups()
+        else:
+            self._labels = CHIP_LABELS
+            self._group_of = CHIP_GROUP_OF
+            self._primary = PRIMARY_CHIPS
+            self._layout = chip_groups()
+        self.root: ui.element | None = None  # 状态条的根元素（dmr-statusbar）；引擎链路不正常时外壳给它加类
         self._banner_box: ui.element | None = None
         self._env_box: ui.element | None = None
         self._signatures: dict[str, tuple] = {}
@@ -142,9 +169,9 @@ class StatusBarView:
     def build_chips(self, seat_bar: Callable[[], None] | None = None, *, make_button: ButtonFactory | None = None) -> None:
         """``seat_bar``：外壳的席位条构建函数，在「账户与席位」组里、本组各项之后调用（P-16 合并呈现）。
         ``make_button``：建「展开明细」按钮用的工厂（外壳传 ``utility_button``，失联时与全部按钮一起禁用）；不给就不建按钮。"""
-        with ui.column().classes("w-full gap-1 dmr-statusbar").mark("statusbar"):
+        with ui.column().classes("w-full gap-1 dmr-statusbar").mark("statusbar") as self.root:
             with ui.element("div").classes("dmr-chips") as self._chips_box:
-                for group, title, keys in chip_groups():
+                for group, title, keys in self._layout:
                     self._groups[group] = self._build_group(group, tr(title), keys, seat_bar if group == SEAT_GROUP else None,
                                                             make_button)
             self._updated = ui.label("").classes("dmr-updated").mark("status-updated")
@@ -174,10 +201,9 @@ class StatusBarView:
         self._label_toggle(view)
         return view
 
-    @staticmethod
-    def _build_chip(key: str) -> _ChipView:
-        rank = " dmr-chip-primary" if key in PRIMARY_CHIPS else ""
-        label_text = tr(CHIP_LABELS[key])
+    def _build_chip(self, key: str) -> _ChipView:
+        rank = " dmr-chip-primary" if key in self._primary else ""
+        label_text = tr(self._labels[key])
         with ui.element("div").classes(f"dmr-chip{rank} {tone_class('unknown')}").mark(f"chip-box-{key}") as box:
             ui.label(label_text).classes("dmr-chip-label")
             value = ui.label(tr("未知")).classes("dmr-chip-value").mark(f"chip-{key}")
@@ -246,7 +272,7 @@ class StatusBarView:
             view = self._chips.get(chip.key)
             if view is None:
                 continue
-            by_group.setdefault(CHIP_GROUP_OF.get(chip.key, CHIP_GROUPS[-1][0]), []).append(chip)
+            by_group.setdefault(self._group_of.get(chip.key, CHIP_GROUPS[-1][0]), []).append(chip)
             view.value.set_text(chip.text)
             view.pop_value.set_text(chip.text)
             view.pop_detail.set_text(chip.detail)
@@ -277,7 +303,7 @@ class StatusBarView:
                     element.classes(remove=name)
 
     def _update_summary(self, view: _GroupView, chips: list[Chip], *, has_data: bool) -> None:
-        summary = group_summary(chips, has_data=has_data)
+        summary = group_summary(chips, has_data=has_data, primary=self._primary)
         tone = summary.tone if has_data else "unknown"
         if tone != view.tone:
             view.summary.classes(remove=f"dmr-chip-sum--{view.tone}", add=f"dmr-chip-sum--{tone}")
@@ -298,7 +324,7 @@ class StatusBarView:
         """横幅集合（哪几条、什么文字）变了才重建；详情文字（如「已失联 20 秒」）每次就地更新。"""
         groups: dict[str, list[Banner]] = {"env": [], "alert": []}
         for banner in banners:
-            env = banner.key in ENV_BANNERS and self._env_box is not None
+            env = (banner.key in ENV_BANNERS or banner.key in ENGINE_ENV_BANNERS) and self._env_box is not None
             groups["env" if env else "alert"].append(banner)
         for name, box in (("env", self._env_box), ("alert", self._banner_box)):
             if box is None:

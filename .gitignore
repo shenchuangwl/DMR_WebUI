@@ -40,6 +40,7 @@ bit/config/*.py
 !bit/config/bit_short_term_config.py
 !bit/config/bit_long_term_config.py
 !bit/config/feature_switches.py
+!bit/config/bit_multi_config.py
 !bit/config/switch_model.py
 # 示例模板始终放行
 !config/*.example.py
@@ -90,6 +91,7 @@ dist/
 data/**/*.csv
 data/**/*.json
 data/runtime_state/
+/data/bit_multi/
 bit/data/**/*.json
 bit/data/**/*.csv
 *_position_*.json

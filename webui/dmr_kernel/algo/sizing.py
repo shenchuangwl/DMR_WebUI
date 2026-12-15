@@ -2,7 +2,7 @@
 
 来源（只读引用 DMR 源码；sha256 是该行段原文 UTF-8 的哈希，与 tests/parity/source_hashes.json 一致）：
 
-- bit/strategy/bit_short_term/position_manager.py:19-23  ShortTermPositionManager.calculate_position_size
+- bit/strategy/bit_short_term/position_manager.py:20-24  ShortTermPositionManager.calculate_position_size
   sha256 a90f0a760b41a77a900807b8122f1ed133db3ea40257d9987b8c2b52efc0cc14
 
 誊写：``qty_raw`` = 金额 / 价格，不取整；输入是 Decimal 时与原实现逐位相同（按调用方当前的 Decimal 上下文相除，与原实现一样）。

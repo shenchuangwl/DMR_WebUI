@@ -29,6 +29,7 @@ MESSAGES: dict[str, str | tuple[str, str]] = {
     "测试网": "Testnet",
     "主网只读影子": "Mainnet read-only shadow",
     "主网实盘": "Mainnet live",
+    "引擎模式": "Engine mode",
     "数据流切换中": "Data stream switching",
     "对账未知": "Reconciliation unknown",
     "对账不一致": "Reconciliation mismatch",
@@ -363,4 +364,10 @@ MESSAGES: dict[str, str | tuple[str, str]] = {
     "替身交易所返回 HTTP {status}": "The stand-in exchange returned HTTP {status}",
     "未知的故障开关：{value!r}": "Unknown fault switch: {value!r}",
     "价格覆盖需要 price、pct 或 clear 之一": "Price override needs one of price, pct or clear",
+    # 第二阶段（约定 C-1，configview）：单币种单笔金额与可空的布尔项
+    "未设（只记录）": "Not set (record only)",
+    "第 {n} 行写法不对：{line}": "Line {n} is malformed: {line}",
+    "合约代码重复：{code}": "Duplicate symbol: {code}",
+    "{code} 不是交易所合约代码（要以 USDT 结尾，例如 LTCUSDT）": "{code} is not an exchange symbol (it must end with USDT, e.g. LTCUSDT)",
+    "（空：所有币用全局单笔金额）": "(empty: every symbol uses the global notional)",
 }

@@ -23,17 +23,20 @@ class ShortTermRiskManager:
     单位：已实现盈亏以 USDT 计；``*_pct`` 阈值是账户权益的比例。
     """
 
-    def __init__(self, exchange):
+    def __init__(self, exchange, config=None):
         self.exchange = exchange
-        self.config = SHORT_TERM_CONFIG
+        self.config = config if config is not None else SHORT_TERM_CONFIG
+        self._config_injected = config is not None   # 【多币种改造 BM-01】True 表示由多币种引擎传入了逐币配置
         self.limits = resolve_limits(self.config.get('risk_config', {}))
-        self.ledger = RiskLedger('bit_short_term')
+        # 【多币种改造 BM-01】演练隔离（方案 13.8 节）：配置里有 risk_ledger_name 时用它作账本名；没有时仍是原名
+        self.ledger = RiskLedger(self.config.get('risk_ledger_name') or 'bit_short_term')
         self.max_daily_loss_pct = self.limits['max_daily_loss_pct']
         self.max_drawdown_pct = self.limits['max_drawdown_pct']
         self.max_daily_trades = self.limits['max_daily_trades']
 
+        # 【多币种改造 BM-01】传入逐币配置时日志名带币种后缀；未传入时与原来完全一致
         self.logger = setup_logger(
-            name='ShortTermRiskManager',
+            name=f"ShortTermRiskManager[{self.config['symbol']}]" if self._config_injected else 'ShortTermRiskManager',
             log_file=self.config['log_config']['log_file']
         )
 

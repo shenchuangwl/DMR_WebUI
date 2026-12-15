@@ -24,12 +24,22 @@
 ``close_all_timeout_s``；五种逐仓结果 closed / closed_externally / failed / unknown / residual；收尾复查最多两轮
 （``MAX_RECHECK_ROUNDS``）重平 failed 与 residual，unknown 不重发（重发由协调者按回查规则决定），只在最后再读一次；
 时限到或被中止后锁立即释放、模型回到已停止。
+
+引擎模式用同文件里的 ``EngineCloseAll(deps, *, bus)``（装配层构造并 ``install``；``CloseAll`` 不动），方法签名和 ``CloseAll`` 一致：
+- ``preview``：两种范围结果相同（引擎的 ``close_all`` 平掉它有记录的全部持仓，不分来源）。``included`` 是引擎的全部持仓，
+  ``excluded`` 是账户里有、引擎没有记录的仓位（已去掉引擎有记录的），两者取自同一份快照；引擎账本读不到时都是空表。
+- ``start``：统一步骤（需口令，没有任何和引擎有关的预检）→ 加「批量平仓中」锁 → 关闸 → 立即重写设置文件 → 后台任务写一条
+  ``close_all`` 指令、等回执（``max(60, close_all_timeout_s)`` 秒）→ 放锁、记结果。设置文件没有落盘时指令照发，结果里注明。
+  不因为引擎链路状态拒绝；等不到回执记 ``unknown``。逐仓明细每行 ``{"position_id","symbol","side","result","detail",
+  "order_id","remaining_amount"}``，对不上预览持仓的行 ``position_id`` 是 None。
+- ``abort``：不提供（指令已经交给引擎），409 ``not_allowed``。``tick`` 恒返回 0。
 """
 from __future__ import annotations
 
 import asyncio
 import dataclasses
 import logging
+import math  # P4：一键全平等待时限的兜底
 from decimal import Decimal
 from typing import Any
 
@@ -55,6 +65,7 @@ from dmr_kernel.core.types import (
 )
 from dmr_kernel.core.modelstate import OpLockConflict
 from dmr_kernel.ledger.records import OperationRecord, PositionRecord
+from dmr_kernel.ops import common as _ops_common  # P4：读持仓的时限按模块属性取（ENGINE_LINK_NOTE_TIMEOUT_S）
 from dmr_kernel.ops.common import (
     Caller,
     OpRejected,
@@ -68,12 +79,13 @@ from dmr_kernel.ops.common import (
     not_found,
     not_implemented,
     require_allowed,
+    run_engine_command,
     run_protected,
 )
 
 log = logging.getLogger(__name__)
 
-__all__ = ["MAX_RECHECK_ROUNDS", "SCOPES", "CloseAll", "install", "start_close_all"]
+__all__ = ["MAX_RECHECK_ROUNDS", "SCOPES", "CloseAll", "EngineCloseAll", "install", "start_close_all"]
 
 MAX_RECHECK_ROUNDS = 2
 SCOPES = ("model", "all_managed")
@@ -468,9 +480,174 @@ class CloseAll:
             log.exception("操作 %s 无法记为失败", op_id)
 
 
+# ---------------------------------------------------------------- 引擎模式
+
+ENGINE_EXCLUDED_REASON = "账户里有、引擎没有记录：一键全平不会动它，请在 Binance 页面上处理"
+ENGINE_WRITE_ERROR = ("开仓闸已关闭，但设置文件没有写成；引擎最迟 60 秒后会因设置过期停止新开仓。"
+                      "这段时间里刚平掉的币有可能被重新开仓，请核对持仓")
+ENGINE_MIN_WAIT_S = 60  # 等回执的时限不短于这么多秒（配置 close_all_timeout_s 更长时用配置的）
+ENGINE_FALLBACK_WAIT_S = 120  # close_all_timeout_s 读不到或不合格时用它（这一项的缺省值，P4 §4.6）
+
+
+def _wait_s(deps: OpsDeps) -> int:
+    """一键全平等回执的时限（P4 §4.6）：``close_all_timeout_s`` 抛异常、不是有限的数、不大于 0 时用 120，再和 60 取大。
+    不抛异常：取时限不能让指令发不出去。"""
+    try:
+        value = deps.config_get("close_all_timeout_s")
+    except Exception:
+        log.exception("一键全平：读配置 close_all_timeout_s 出错，按 %s 秒等回执", ENGINE_FALLBACK_WAIT_S)
+        value = None
+    try:
+        usable = (not isinstance(value, bool) and isinstance(value, (int, float, Decimal))
+                  and math.isfinite(value) and value > 0)
+    except Exception:
+        usable = False
+    if not usable:
+        if value is not None:
+            log.warning("一键全平：配置 close_all_timeout_s 不合格（%r），按 %s 秒等回执", value, ENGINE_FALLBACK_WAIT_S)
+        value = ENGINE_FALLBACK_WAIT_S
+    return max(ENGINE_MIN_WAIT_S, int(value))
+
+
+class EngineCloseAll:
+    """引擎模式的一键全平：内核不逐仓下单，写一条 ``close_all`` 指令交给引擎，等它的回执。方法签名和 ``CloseAll`` 一致。"""
+
+    crashed = None
+
+    def __init__(self, deps: OpsDeps, *, bus: EventBus | None) -> None:
+        self._deps = deps
+        self._bus = bus
+
+    async def preview(self, scope: str) -> dict[str, Any]:
+        """两种范围结果相同。``included``、``excluded`` 取自同一份快照，同一笔仓不会两边都有；读不到账本时都是空表。"""
+        CloseAll._check_scope(scope)
+        deps = self._deps
+        state = deps.modelstate.current()
+        require_allowed(state, "close_all")
+        rows, untracked = await deps.engine.holdings()
+        return {"scope": scope, "model_version": state.version, "included": [rec for rec, _ in rows],
+                "excluded": [{"position": rec, "reason": ENGINE_EXCLUDED_REASON} for rec in untracked],
+                "mixed_included": []}
+
+    async def start(self, caller: Caller, *, op_id: str, scope: str, model_version: int, password: str | None = None,
+                    verify: Verifier | None = None, parent_op_id: str | None = None) -> tuple[OperationRecord, bool]:
+        return await run_protected(self._start(caller, op_id, scope, model_version, password, verify, parent_op_id))
+
+    async def _start(self, caller: Caller, op_id: str, scope: str, model_version: int, password: str | None,
+                     verify: Verifier | None, parent_op_id: str | None) -> tuple[OperationRecord, bool]:
+        deps = self._deps
+        CloseAll._check_scope(scope)
+        params: dict[str, Any] = {"scope": scope}
+        if parent_op_id:
+            params["parent_op_id"] = parent_op_id
+        # 没有预检：一键全平不需要读持仓就能发（指令里币种、方向都是空），引擎失联、账本读不到时照样受理
+        admission = await admit(deps, caller, op_id=op_id, op_type=OperationType.CLOSE_ALL, allowed_key="close_all",
+                                model_version=model_version, reauth=True, password=password, verify=verify,
+                                scope=scope, params=params)
+        if not admission.is_new:
+            return admission.record, False
+        try:
+            await deps.modelstate.acquire_op_lock(OpLock.BULK_CLOSING, owner=op_id)
+            await deps.modelstate.set_gate(Gate.STOPPED, reason=f"一键全平（操作 {op_id}，{caller.operator}）")
+        except OpLockConflict as exc:
+            await finish_op(deps, op_id, OperationStatus.REJECTED, {"message": str(exc)})
+            raise not_allowed(str(exc)) from None
+        except BaseException as exc:
+            await self._release(op_id)
+            await self._fail(op_id, exc)
+            raise
+        started_ms = deps.clock.now_ms()
+        try:
+            wrote = await self._write_settings(op_id)
+            included = await self._held(op_id)
+            deps.engine_tasks.spawn(op_id, self._run(caller, op_id, scope, included, wrote, started_ms))
+        except BaseException as exc:
+            await self._release(op_id)
+            await self._fail(op_id, exc)
+            raise
+        return admission.record, True
+
+    async def _write_settings(self, op_id: str) -> bool:
+        """关闸之后立即重写设置文件。没有落盘不拦指令：平仓是减风险的动作。"""
+        try:
+            return bool(await self._deps.engine.writer.write_now())
+        except Exception:
+            log.exception("一键全平 %s：重写设置文件出错，指令照发", op_id)
+            return False
+
+    async def _held(self, op_id: str) -> list[PositionRecord]:
+        """发指令时引擎记录的持仓（给逐仓明细配编号用）；读不到是空表，不拦指令。
+
+        这一次读排在写指令之前，最多等 ``ENGINE_LINK_NOTE_TIMEOUT_S`` 秒（P4 §13 N3）：引擎账本被占住时不拖住指令，
+        超时和出错一样给空表（逐仓明细的 ``position_id`` 因此可能是空，平仓不受影响）。"""
+        try:
+            return [rec for rec, _ in await asyncio.wait_for(self._deps.engine.positions(),
+                                                             _ops_common.ENGINE_LINK_NOTE_TIMEOUT_S)]
+        except TimeoutError:
+            log.warning("一键全平 %s：读引擎持仓超时，指令照发", op_id)
+            return []
+        except Exception:
+            log.exception("一键全平 %s：读引擎持仓出错，指令照发", op_id)
+            return []
+
+    async def wait(self, op_id: str) -> None:
+        await self._deps.engine_tasks.wait(op_id)
+
+    async def abort(self, caller: Caller | None = None, *, op_id: str, target_op_id: str, operator: str | None = None,
+                    session_id: int | None = None) -> dict[str, Any]:
+        raise not_allowed("引擎模式的一键全平不能中止：指令已经交给引擎")
+
+    async def tick(self) -> int:
+        return 0
+
+    async def _run(self, caller: Caller, op_id: str, scope: str, included: list[PositionRecord], wrote: bool,
+                   started_ms: int) -> None:
+        """后台任务：写指令、等回执、放锁、记结果。只兜 ``Exception``；被取消时什么都不记，操作留在进行中，
+        锁由下次启动清掉。"""
+        deps = self._deps
+        wait_s = _wait_s(deps)  # 放在 try 之外、不抛异常：时限读不到也照发指令（P4 §4.6）
+        try:
+            outcome = await run_engine_command(deps, op_id=op_id, kind="close_all", operator=caller.operator,
+                                               wait_s=wait_s, included=included)
+            try:
+                await self._release(op_id)  # 锁立即释放、闸保持已停止
+            except Exception:
+                log.exception("一键全平 %s：释放操作锁出错", op_id)
+            timed_out = outcome.ack_wait == "timeout"  # 只有等到时限没有回执才算超时（P4 §4.10）
+            result = {**outcome.result, "per_position": outcome.per_position, "unknown_open_orders": [],
+                      "duration_ms": deps.clock.now_ms() - started_ms, "timed_out": timed_out, "aborted": False,
+                      "rounds": 1, "settings_written": wrote}
+            if not wrote:
+                result["write_error"] = ENGINE_WRITE_ERROR
+            await finish_op(deps, op_id, outcome.status, result, per_position=outcome.per_position)
+        except Exception as exc:
+            log.exception("一键全平 %s 出现内部错误", op_id)
+            try:
+                await self._release(op_id)
+            except Exception:
+                log.exception("一键全平 %s：释放操作锁出错", op_id)
+            await self._fail(op_id, exc)
+
+    async def _release(self, op_id: str) -> None:
+        deps = self._deps
+        try:
+            await deps.modelstate.release_op_lock(OpLock.BULK_CLOSING, owner=op_id)
+        except OpLockConflict:
+            await deps.modelstate.release_op_lock(OpLock.BULK_CLOSING)
+        if deps.modelstate.current().gate is not Gate.STOPPED:
+            await deps.modelstate.set_gate(Gate.STOPPED, reason=f"一键全平收尾（操作 {op_id}）")
+
+    async def _fail(self, op_id: str, exc: BaseException) -> None:
+        try:
+            await finish_op(self._deps, op_id, OperationStatus.FAILED,
+                            {"message": f"内部错误（{type(exc).__name__}），详情见内核日志"})
+        except Exception:
+            log.exception("操作 %s 无法记为失败", op_id)
+
+
 # ---------------------------------------------------------------- 给 M2A 的入口
 
-_installed: CloseAll | None = None
+_installed: Any = None  # CloseAll，引擎模式是 EngineCloseAll
 
 
 def install(close_all: CloseAll | None) -> None:

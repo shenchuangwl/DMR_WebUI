@@ -25,6 +25,11 @@
 - 要不要说一声（``gap_note``）：所示的不足要的根数、而内核的回答里还有更早的没画出来（隔着缺口），或者没补到。
 
 时间一律是毫秒；「现在」由调用方传入（控制器用注入的时钟）。
+
+引擎模式（P4）：``contiguous``、``newer_due``、``behind``、``wants_more``、``compose`` 多一个可选参数 ``periods``（周期 → 毫秒，
+缺省 ``PERIOD_MS``），``contiguous``、``compose`` 另有 ``dmr_window``（缺省 ``DMR_WINDOW``）。引擎模式的调用方传
+``engineviews.ENGINE_PERIOD_MS`` 和 ``None``：``dmr`` 是引擎每轮记下的原值，不做「接在洞后面的前 n 根置空」那套推断。
+不传时与原来逐字节相同；``PERIOD_MS``、``DMR_WINDOW`` 两张表本身不动。
 """
 from __future__ import annotations
 
@@ -115,11 +120,12 @@ def _not_before(items: Any, end_key: str, first_ms: int) -> list:
     return out
 
 
-def contiguous(data: Any, tf: Any, limit: int | None = None) -> Any:
+def contiguous(data: Any, tf: Any, limit: int | None = None, *, periods: Mapping[str, int] = PERIOD_MS,
+               dmr_window: Mapping[str, int] | None = DMR_WINDOW) -> Any:
     """只留最新的连续一段（给了 ``limit`` 就再留其中最新的 ``limit`` 根）；DMR、成交、止损段跟着裁（见模块说明）。
 
     没有要裁的（本来就连续、也没超出根数）、周期不认识、数据不是字典时返回原对象；否则返回新字典，不改入参。"""
-    period = PERIOD_MS.get(tf) if isinstance(tf, str) else None
+    period = periods.get(tf) if isinstance(tf, str) else None
     if period is None or not isinstance(data, Mapping):
         return data
     times = open_times(data)
@@ -128,7 +134,8 @@ def contiguous(data: Any, tf: Any, limit: int | None = None) -> Any:
     if len(shown) == len(times):
         return data
     keep = set(shown)
-    tainted = set(run[:DMR_WINDOW[tf]]) if len(run) < len(times) else set()  # 接在洞后面：前 n 根的 DMR 用到了洞之前的 K 线
+    window = dmr_window.get(tf, 0) if dmr_window is not None else 0  # None：引擎模式，DMR 是原值，不推断
+    tainted = set(run[:window]) if len(run) < len(times) else set()  # 接在洞后面：前 n 根的 DMR 用到了洞之前的 K 线
     dmr = [[item[0], None] if item[0] in tainted else item for item in _list(data, "dmr")
            if isinstance(item, (list, tuple)) and len(item) >= 2 and _int(item[0]) in keep]
     return {**data, "candles": [item for item in _list(data, "candles") if _bar_time(item) in keep], "dmr": dmr,
@@ -138,36 +145,36 @@ def contiguous(data: Any, tf: Any, limit: int | None = None) -> Any:
 
 # ------------------------------------------------------------------ 新鲜度
 
-def _overdue(last_ms: Any, tf: Any, now_ms: int, grace_ms: int) -> bool:
-    period = PERIOD_MS.get(tf) if isinstance(tf, str) else None
+def _overdue(last_ms: Any, tf: Any, now_ms: int, grace_ms: int, periods: Mapping[str, int] = PERIOD_MS) -> bool:
+    period = periods.get(tf) if isinstance(tf, str) else None
     stamp = _int(last_ms)
     return period is not None and stamp is not None and now_ms >= stamp + 2 * period + grace_ms
 
 
-def newer_due(last_ms: Any, tf: Any, now_ms: int) -> bool:
+def newer_due(last_ms: Any, tf: Any, now_ms: int, *, periods: Mapping[str, int] = PERIOD_MS) -> bool:
     """最新一根开盘于 ``last_ms``：它的下一根已经收盘 ``DUE_GRACE_MS`` 以上，该有更新的一根了。判断不了（没有 K 线、周期不认识）算否。"""
-    return _overdue(last_ms, tf, now_ms, DUE_GRACE_MS)
+    return _overdue(last_ms, tf, now_ms, DUE_GRACE_MS, periods)
 
 
-def behind(last_ms: Any, tf: Any, now_ms: int) -> bool:
+def behind(last_ms: Any, tf: Any, now_ms: int, *, periods: Mapping[str, int] = PERIOD_MS) -> bool:
     """同 ``newer_due``，宽限是 ``BEHIND_GRACE_MS``：到这时还没有更新的一根，页面要如实提示。"""
-    return _overdue(last_ms, tf, now_ms, BEHIND_GRACE_MS)
+    return _overdue(last_ms, tf, now_ms, BEHIND_GRACE_MS, periods)
 
 
-def wants_more(data: Any, tf: Any, limit: int, now_ms: int) -> bool:
+def wants_more(data: Any, tf: Any, limit: int, now_ms: int, *, periods: Mapping[str, int] = PERIOD_MS) -> bool:
     """基础请求（要 ``limit`` 根）的回答值不值得再要一次加大的。三条都满足才要：
 
     1. 回来的根数不少于 ``limit``——不足说明内核这一次已经自己向交易所补过，再要也是同样的结果；
     2. ``limit`` 小于 ``MORE_LIMIT``——否则没法再加大；
     3. 最新的连续一段该补了，或者它前面有洞而且不到 ``KERNEL_FETCH_BARS`` 根（已有这么多时再要也不会更长）。"""
-    period = PERIOD_MS.get(tf) if isinstance(tf, str) else None
+    period = periods.get(tf) if isinstance(tf, str) else None
     if period is None or limit >= MORE_LIMIT or len(_list(data, "candles")) < limit:
         return False
     times = open_times(data)
     run = trailing_run(times, period)
     if not run:
         return False
-    return newer_due(run[-1], tf, now_ms) or (len(run) < len(times) and len(run) < KERNEL_FETCH_BARS)
+    return newer_due(run[-1], tf, now_ms, periods=periods) or (len(run) < len(times) and len(run) < KERNEL_FETCH_BARS)
 
 
 # ------------------------------------------------------------------ 画哪一份
@@ -176,7 +183,8 @@ def _dmr_time(item: Any) -> int | None:
     return _int(item[0]) if isinstance(item, (list, tuple)) and len(item) >= 2 else None
 
 
-def compose(base: Any, extra: Any, tf: Any, limit: Any) -> Any:
+def compose(base: Any, extra: Any, tf: Any, limit: Any, *, periods: Mapping[str, int] = PERIOD_MS,
+            dmr_window: Mapping[str, int] | None = DMR_WINDOW) -> Any:
     """页面用的 K 线数据。``base`` 是本次基础请求的回答，``extra`` 是台账里加大请求得到的连续段（没有就是 None）。
 
     K 线与 DMR：两者各取最新的连续一段。
@@ -188,9 +196,9 @@ def compose(base: Any, extra: Any, tf: Any, limit: Any) -> Any:
     - 否则谁的最新一根更新用谁，一样新用更长的，再一样用 ``base``。
 
     成交与止损段：始终取 ``base`` 的（每次轮询都是新的），按所示首根裁剪。用 ``base`` 且没有要裁的时返回 ``base`` 原对象。"""
-    view = contiguous(base, tf, limit)
-    period = PERIOD_MS.get(tf) if isinstance(tf, str) else None
-    other = contiguous(extra, tf) if extra is not None and period is not None else None
+    view = contiguous(base, tf, limit, periods=periods, dmr_window=dmr_window)
+    period = periods.get(tf) if isinstance(tf, str) else None
+    other = contiguous(extra, tf, periods=periods, dmr_window=dmr_window) if extra is not None and period is not None else None
     held = open_times(other)
     if not held:
         return view

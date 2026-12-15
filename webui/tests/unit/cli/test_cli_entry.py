@@ -35,7 +35,7 @@ def imported_names(path: Path) -> set[str]:
 
 
 def test_the_expected_modules_exist():
-    assert {"__init__", "__main__", "client", "commands", "main", "render"} <= {p.stem for p in cli_modules()}
+    assert {"__init__", "__main__", "client", "commands", "deployment", "main", "render"} <= {p.stem for p in cli_modules()}
 
 
 @pytest.mark.parametrize("path", cli_modules(), ids=lambda p: p.name)

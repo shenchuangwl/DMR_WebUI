@@ -25,6 +25,7 @@ ENV_LABELS = {
     "testnet": N_("测试网"),
     "mainnet_shadow": N_("主网只读影子"),
     "mainnet_live": N_("主网实盘"),
+    "engine": N_("引擎模式"),  # P4：DMR_ENV=engine（bit 多币种引擎）
 }
 
 SUPPRESSION_LABELS = {

@@ -43,6 +43,7 @@ LAYER_MAP: dict[str, object] = {
     "dmr_kernel.core.riskgate": 3,
     "dmr_kernel.core.limits": 3,
     "dmr_kernel.core.coordinator": 4,
+    "dmr_kernel.bridge": 4,
     "dmr_kernel.models.base": "5base",
     "dmr_kernel.core.protection": 5,
     "dmr_kernel.core.reconcile": 5,

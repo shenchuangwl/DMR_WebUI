@@ -7,6 +7,8 @@
 #   console    进程号 / 存活 / 健康：首页（未登录会跳到登录页）最终返回 200
 #
 # 每行形如：  standin    pid=1234    alive=yes health=ok   http://127.0.0.1:18220    替身交易所
+# 引擎模式（DMR_ENV=engine）没有 standin 那一行（由 lib.sh 的 print_status 判断）；多币种引擎不在这张表里，
+# 它的状态看它自己的服务单元和网页上的状态条。
 # 退出码：0 全部存活且健康；1 有进程不在或不健康；2 配置无效。只读：不创建目录、不改动任何文件。
 set -euo pipefail
 export PATH=/usr/bin:/bin
@@ -19,6 +21,10 @@ case "${1:-}" in
 esac
 
 load_config
-say "DMR 开发环境状态  var: $DMR_VAR_DIR"
+if [ "$DMR_STANDIN_ENABLED" = 1 ]; then
+  say "DMR 开发环境状态  var: $DMR_VAR_DIR"
+else
+  say "DMR 引擎模式（交易由多币种引擎执行，引擎由它自己的服务单元起停，不在下表）  var: $DMR_VAR_DIR"
+fi
 print_status
 [ "$STATUS_OK" = 1 ]

@@ -274,7 +274,7 @@ def test_other_methods_on_the_config_path_are_not_there(kit, seated):
 
 def test_listing_the_config_still_works_next_to_the_new_route(kit, seated):
     change(seated, "leverage", 3)
-    assert {item["key"] for item in seated.get("/config").json()["items"]} == set(configdefs.DEFINITIONS)
+    assert {item["key"] for item in seated.get("/config").json()["items"]} == {k for k, d in configdefs.DEFINITIONS.items() if not d.engine_only}
 
 
 # ====================================================================== POST /operators

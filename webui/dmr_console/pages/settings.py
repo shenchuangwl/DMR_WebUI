@@ -19,6 +19,7 @@ v3（只改外观与结构；保存、校验、提示与席位规则不变）：
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -26,6 +27,7 @@ from fastapi.responses import RedirectResponse
 from nicegui import ui
 
 from dmr_console import configview as C
+from dmr_console import engineviews as EV
 from dmr_console import labels as L
 from dmr_console.app import TITLE, ConsoleUi
 from dmr_console.components import kit
@@ -82,13 +84,31 @@ def matches(row: C.ConfigRow, query: str) -> bool:
 
 def comparable(row: C.ConfigRow, raw: Any) -> tuple:
     """「未保存」的比较口径（P-14）：输入框内容按与保存相同的解析结果比（10 与 10.0、btcusdt 与 BTCUSDT 相同）；
-    解析不了（形状不对、空）就按去首尾空白的文字比。"""
+    解析不了（形状不对、空）就按去首尾空白的文字比。单币种金额表按（代码, 金额数值）比，写法、先后不同算相同（第二阶段 C-1）。"""
     value, problem = C.parse_input(row, raw)
     if problem:
         return ("text", raw.strip() if isinstance(raw, str) else raw)
     if row.kind == "decimal" and isinstance(value, str):
         return ("value", Decimal(value))
+    if row.kind == "symbol_amounts" and isinstance(value, dict):
+        return ("value", tuple(sorted((code, Decimal(amount)) for code, amount in value.items())))
     return ("value", value)
+
+
+# 第二阶段（C-1 第 5 条、C-2 第 1a 条）：可空的布尔项在引擎模式下用三选一的下拉，选项键是下面三个（值见 TRI_VALUES）
+TRI_VALUES = {"unset": None, "yes": True, "no": False}
+
+
+def tri_key(value: Any) -> str:
+    """可空布尔项的现值 → 下拉的选项键（空就是「未设（只记录）」）。"""
+    return "yes" if value is True else "no" if value is False else "unset"
+
+
+def field_value(row: C.ConfigRow, raw: Any) -> Any:
+    """输入控件的值 → 交给 ``parse_input`` 的值：可空布尔项的三选一下拉换回 None / True / False，其余原样。"""
+    if row.kind == "bool" and row.nullable:
+        return TRI_VALUES.get(raw) if isinstance(raw, str) else None
+    return raw
 
 
 def counts(groups: list[C.ConfigGroup]) -> dict[str, int]:
@@ -106,10 +126,12 @@ def build(shell: Shell) -> None:
     controller = shell.controller
     actions = shell.actions
     state = {"loading": False, "loaded": False, "retry_ms": 0, "switch": False}
+    state["role"] = EV.effective_role(controller.state)  # 引擎模式（P4）：按哪个角色置灰；角色变了重画
     saving: set[str] = set()
     buttons: list = []
     shown: list = []  # P-14：每组 (分组面板, 分组标题, 模型 3 分区或 None, [(行, 卡片)], 锚点链接)，供过滤切显隐
     unsaved_keys: set[str] = set()
+    dynamic: list = []  # 第二阶段：随 /state 变的几行（设置版本、单币种金额警示），每次刷新时重算；清单重建时清空
 
     header = shell.page_header(tr(PAGE_TITLE), tr(PAGE_HINT), icon="o_settings")
     header.title.mark("page-header-title settings-title")
@@ -195,6 +217,150 @@ def build(shell: Shell) -> None:
                 ui.label(tr(C.READONLY_NOTE) + tr(M3_NOTE_TAIL)).classes("dmr-hint").mark("m3-readonly-note")
         return section
 
+    async def ask_engine_reauth() -> bool:
+        """引擎模式（§6.4 /settings）：「真实模式确认」由否改是之前先弹口令框调 ``/auth/reauth``；成功才继续提交。
+        第二阶段（C-2 第 5 条、WP-18 第 2 条）：框里加危险色一行「将用真实资金按原策略自动下单」、参数摘要、「我已知晓」勾选框
+        （不勾时「确认」按钮禁用，提交前再判一次）和底部说明。"""
+        with ui.dialog() as dialog, ui.card().classes("dmr-eng-reauth").mark("cfg-reauth-dialog"):
+            ui.label(tr(EV.REAUTH_TITLE)).classes("dmr-h2")
+            ui.label(tr(EV.LIVE_CONFIRM_DANGER)).classes("dmr-eng-live-warning").mark("cfg-reauth-danger")
+            ui.label(EV.live_confirm_summary(controller.state)).classes("dmr-eng-note").mark("cfg-reauth-summary")
+            ui.label(tr(EV.REAUTH_HINT)).classes("dmr-eng-note")
+            password = ui.input(tr("口令"), password=True).props("dense autocomplete=current-password").mark("cfg-reauth-password")
+            ack = ui.checkbox(tr(EV.LIVE_CONFIRM_ACK)).mark("cfg-reauth-ack")
+            problem = kit.kernel_text(ui.label("").classes("dmr-reason dmr-field-error dmr-kernel-text").mark("cfg-reauth-message"))
+
+            async def submit() -> None:
+                if ack.value is not True:  # 没勾「我已知晓」：不提交（按钮本来就禁用，这里再兜一次）
+                    return
+                if not password.value:
+                    problem.set_text(tr("请输入口令"))
+                    return
+                outcome = await actions.call("auth.reauth", "/auth/reauth", lambda _op: {"password": password.value},
+                                             with_op_id=False)
+                password.set_value("")
+                if outcome.ok:
+                    dialog.submit(True)
+                else:
+                    problem.set_text(outcome.text)
+
+            with ui.row().classes("items-center gap-2"):
+                confirm = ui.button(tr("确认"), on_click=submit).props("no-caps unelevated color=dmr-action").mark(
+                    "cfg-reauth-confirm")
+                ui.button(tr("取消"), on_click=lambda: dialog.submit(False)).props("no-caps flat").mark("cfg-reauth-cancel")
+            confirm.disable()
+            ack.on_value_change(lambda e: confirm.set_enabled(e.value is True))
+            ui.label(tr(EV.LIVE_CONFIRM_AFTER)).classes("dmr-eng-note").mark("cfg-reauth-after")
+        try:
+            return (await dialog) is True
+        finally:
+            dialog.delete()
+
+    async def ask_engine_confirm(row: C.ConfigRow, new_value: Any, clearing: bool) -> bool:
+        """第二阶段（C-2 第 4 条，WP-18）：``EV.CONFIRM_KEYS`` 里的项在引擎模式下「保存」「清空」之前弹确认框：原值 → 新值、
+        生效方式、引擎当前模式（真实用危险色）、估算；「确认保存 / 确认清空」才提交，「取消」不调接口。内核不另加强制确认
+        （DEC-20261204-01）。"""
+        view = EV.confirm_view(row, new_value, clearing, controller.state)
+        with ui.dialog() as dialog, ui.card().classes("dmr-eng-reauth").mark("cfg-confirm-dialog"):
+            ui.label(view.title).classes("dmr-h2").mark("cfg-confirm-title")
+            ui.label(view.change).classes("dmr-eng-note").style("white-space: pre-line").mark("cfg-confirm-change")
+            kit.kernel_text(ui.label(view.applies).classes("dmr-eng-note dmr-kernel-text").mark("cfg-confirm-applies"))
+            ui.label(view.mode).classes("dmr-eng-live-warning" if view.mode_tone == "danger" else "dmr-eng-note").mark(
+                "cfg-confirm-mode")
+            for index, line in enumerate(view.estimates):
+                ui.label(line).classes("dmr-eng-note").mark(f"cfg-confirm-estimate-{index}")
+            with ui.row().classes("items-center gap-2"):
+                ui.button(view.submit, on_click=lambda: dialog.submit(True)).props("no-caps unelevated color=dmr-action").mark(
+                    "cfg-confirm-submit")
+                ui.button(tr("取消"), on_click=lambda: dialog.submit(False)).props("no-caps flat").mark("cfg-confirm-cancel")
+        try:
+            return (await dialog) is True
+        finally:
+            dialog.delete()
+
+    def build_engine_field(row: C.ConfigRow) -> ui.element:
+        """引擎模式下两种新的输入控件（第二阶段）：单币种金额表用多行文本框（3–8 行高），可空的布尔项用三选一下拉
+        （「未设（只记录）」/「是」/「否」，初值等于现值；不改动直接保存提交的是现值，为空就是 null）。"""
+        if row.kind == "symbol_amounts":
+            return ui.textarea(value=row.input_text).props(
+                'dense outlined autogrow input-style="min-height: 4.5em; max-height: 12em"')
+        options = {"unset": tr(C.NOT_SET_RECORD_ONLY), "yes": tr("是"), "no": tr("否")}
+        return ui.select(options, value=tri_key(row.value)).props("dense")
+
+    def engine_field_kind(row: C.ConfigRow) -> bool:
+        return EV.is_engine(controller.state, controller.env_hint) and (
+            row.kind == "symbol_amounts" or (row.kind == "bool" and row.nullable))
+
+    def build_engine_amounts_extras(row: C.ConfigRow, current_value: list) -> None:
+        """单币种金额一行（引擎模式）：输入框下面的写法提示；引擎能力标记里没有 per_symbol_notional 而表不空时的警示（随 /state 更新）。"""
+        ui.label(tr(EV.SYMBOL_AMOUNTS_HINT)).classes("dmr-hint dmr-cfg-main").mark(f"cfg-hint-{row.key}")
+        if row.key != EV.SYMBOL_AMOUNTS_KEY:
+            return
+        warning = ui.label(tr(EV.SYMBOL_AMOUNTS_UNSUPPORTED)).classes("dmr-eng-note dmr-eng-note--warn dmr-cfg-main").mark(
+            "cfg-symbol-amounts-unsupported")
+
+        def refresh() -> None:
+            warning.set_visibility(EV.symbol_amounts_unsupported(controller.state, current_value[0]))
+
+        refresh()
+        dynamic.append(refresh)
+
+    def build_engine_version_line() -> None:
+        label = ui.label(EV.settings_version_text(controller.state)).classes("dmr-eng-note").mark("cfg-settings-version")
+        dynamic.append(lambda: label.set_text(EV.settings_version_text(controller.state)))
+
+    def build_engine_extras(row: C.ConfigRow, card: ui.element) -> None:
+        """引擎模式每项多出的几行：已写给引擎的值（和现值不同时卡片标黄）、谁能改、「真实模式确认」旁那句提醒。"""
+        effective, editors = EV.setting_texts(row)
+        ui.label(effective).classes("dmr-hint dmr-cfg-side dmr-eng-effective").mark(f"cfg-effective-{row.key}")
+        ui.label(editors).classes("dmr-hint dmr-cfg-side").mark(f"cfg-editors-{row.key}")
+        if row.differs:
+            card.classes(add="dmr-eng-differs")
+        if row.key == EV.LIVE_CONFIRM_KEY:
+            ui.label(tr(EV.LIVE_CONFIRM_WARNING)).classes("dmr-eng-live-warning dmr-cfg-side").mark("cfg-live-warning")
+
+    def build_engine_warnings(key: str) -> ui.label:
+        """引擎模式、可改的项：放 ``PUT /config`` 答复里 ``warnings`` 的一行（内核原文，警示色；P4 约定 §13.0 N8 / N12）。
+        起初隐藏，每次内核答复之后由 ``show_engine_warnings`` 填写或收起。"""
+        label = kit.kernel_text(ui.label("").classes("dmr-eng-note dmr-eng-note--warn dmr-cfg-main").mark(f"cfg-warnings-{key}"))
+        label.set_visibility(False)
+        return label
+
+    def show_engine_warnings(label: ui.label | None, outcome: Any) -> None:
+        """内核答复之后：成功而答复里有 ``warnings``（``EV.result_warnings``）就逐条显示，否则收起。缺省模式没有这一行
+        （``label`` 是 None），什么也不做。"""
+        if label is None:
+            return
+        warnings = EV.result_warnings(outcome.result) if outcome.ok else []
+        label.set_text(tr("；").join(warnings))
+        label.set_visibility(bool(warnings))
+
+    def hide_engine_warnings(label: ui.label | None) -> None:
+        """保存在内核答复之前就返回（输入不合格、口令框取消）：上一次的警告也收起（X1 §11 V14 (7) FR-C-R1）。缺省模式 None：不动。"""
+        if label is not None:
+            label.set_visibility(False)
+
+    def build_role_blocked(row: C.ConfigRow, name: ui.label) -> None:
+        """引擎模式、当前角色不在这一项的 editable_by 里：输入框和保存按钮照样摆出来但禁用，旁边写「只有项目总开发师能改」。
+        置灰只是提示，内核另有判定（答 403 时显示内核原文）。"""
+        key = row.key
+        ui.label(tr(EV.DEVELOPER_ONLY)).classes("dmr-hint dmr-cfg-side").mark(f"cfg-readonly-{key}")
+        with ui.row().classes("items-center gap-2 dmr-cfg-main dmr-cfg-edit"):
+            if engine_field_kind(row):  # 第二阶段：单币种金额表、可空的布尔项（C-2 第 1、1a 条）
+                field = build_engine_field(row)
+            elif row.kind == "bool":
+                field = ui.switch(value=bool(row.value))
+            elif row.kind == "choice":
+                field = ui.select(list(row.choices), value=row.value if row.value in row.choices else None).props("dense")
+            else:
+                field = ui.input(value=row.input_text).props("dense")
+            field.mark(f"cfg-input-{key}")
+            field.disable()
+            _attr(field, "aria-labelledby", name.html_id)
+            button = ui.button(tr("保存")).props("dense no-caps outline color=dmr-action-text").mark(f"btn-save-{key}")
+            button.disable()
+            _attr(button, "aria-describedby", name.html_id)
+
     def build_row(row: C.ConfigRow):
         key = row.key
         with ui.column().classes("w-full gap-0 dmr-cfg-item").mark(f"cfg-row-{key}") as card:  # 卡片；≥1024 宽内部两列，DOM 顺序不变
@@ -207,11 +373,21 @@ def build(shell: Shell) -> None:
                 ui.label(row.note).classes("dmr-hint dmr-cfg-side").props("lang=zh-CN")
             message = kit.kernel_text(ui.label("").classes("dmr-reason dmr-cfg-main dmr-kernel-text").mark(f"cfg-msg-{key}"))
             _attr(message, "role", "status")
+            if EV.is_engine(controller.state, controller.env_hint):  # 引擎模式：引擎用的值、谁能改；角色不够时禁用而不是不显示
+                build_engine_extras(row, card)
+                if EV.role_blocked(row, state["role"]):
+                    build_role_blocked(row, name)
+                    return card
             if not row.editable:
                 ui.label(row.readonly_note).classes("dmr-hint dmr-cfg-side").mark(f"cfg-readonly-{key}")
                 return card
+            # 引擎模式：PUT /config 答复里的 warnings 显示在这一行（P4 约定 §13.0 N8 / N12）；缺省模式不建（None）
+            warnings_label = build_engine_warnings(key) if EV.is_engine(controller.state, controller.env_hint) else None
+            current_value = [row.value]  # 第二阶段：这一项的现值（单币种金额警示按它判；保存、清空成功后跟着变）
             with ui.row().classes("items-center gap-2 dmr-cfg-main dmr-cfg-edit"):
-                if row.kind == "bool":
+                if engine_field_kind(row):  # 第二阶段：单币种金额表、可空的布尔项（C-2 第 1、1a 条）
+                    field = build_engine_field(row)
+                elif row.kind == "bool":
                     field = ui.switch(value=bool(row.value))
                 elif row.kind == "choice":
                     field = ui.select(list(row.choices), value=row.value if row.value in row.choices else None).props("dense")
@@ -221,13 +397,44 @@ def build(shell: Shell) -> None:
                 _attr(field, "aria-labelledby", name.html_id)  # P-95：可访问名称 = 可见的显示名
                 saved = [field.value]  # 「未保存」的比较基准：起初是当前值，保存成功后是那次提交的输入
 
+                async def ask_engine_second(row: C.ConfigRow, value: Any, clearing: bool) -> bool:
+                    """第二阶段（WP-18）：引擎模式、``CONFIRM_KEYS`` 里的项先弹确认框；取消 → 行内写「已取消，没有提交」并收起警告行，
+                    不调接口。不在 ``CONFIRM_KEYS`` 里或缺省模式：直接放行。"""
+                    if not (EV.is_engine(controller.state, controller.env_hint) and EV.needs_engine_confirm(row)):
+                        return True
+                    saving.add(row.key)
+                    try:
+                        # 原值取这一项的现值（保存、清空成功之后跟着变，不是进页面时的值）
+                        confirmed = await ask_engine_confirm(replace(row, value=current_value[0]), value, clearing)
+                    finally:
+                        saving.discard(row.key)
+                    if not confirmed:
+                        message.set_text(tr(EV.CONFIRM_CANCELLED))
+                        hide_engine_warnings(warnings_label)
+                    return confirmed
+
                 async def save(row=row, field=field, current=current, message=message) -> None:
                     if row.key in saving:
                         return
                     raw = field.value
-                    value, problem = C.parse_input(row, raw)
+                    value, problem = C.parse_input(row, field_value(row, raw))
                     if problem:
                         message.set_text(tr("{label}：{problem}").format(label=row.label, problem=problem))
+                        hide_engine_warnings(warnings_label)  # FR-C-R1
+                        return
+                    if EV.is_engine(controller.state, controller.env_hint) and EV.live_confirm_needs_reauth(row, value):
+                        if row.key in saving:
+                            return
+                        saving.add(row.key)
+                        try:
+                            confirmed = await ask_engine_reauth()  # 「真实模式确认」由否改是：先重输口令，成功才提交
+                        finally:
+                            saving.discard(row.key)
+                        if not confirmed:
+                            message.set_text(tr("没有提交：需要先重新输入口令"))
+                            hide_engine_warnings(warnings_label)  # FR-C-R1
+                            return
+                    if row.key in saving or not await ask_engine_second(row, value, False):
                         return
                     saving.add(row.key)
                     try:
@@ -235,7 +442,8 @@ def build(shell: Shell) -> None:
                     finally:
                         saving.discard(row.key)
                     if outcome.ok:
-                        current.set_text(C.format_value(outcome.result.get("new", value)))
+                        current_value[0] = outcome.result.get("new", value)
+                        current.set_text(C.format_row_value(row, outcome.result.get("new", value)))
                         applies = outcome.result.get("applies")
                         message.set_text(tr("已保存：{applies}").format(applies=applies) if isinstance(applies, str) and applies
                                          else tr("已保存"))
@@ -243,17 +451,47 @@ def build(shell: Shell) -> None:
                         refresh_unsaved()
                     else:
                         message.set_text(outcome.text)
+                    show_engine_warnings(warnings_label, outcome)  # 引擎模式才有这一行（N8）
 
                 save_button = shell.utility_button(tr("保存"), save, f"btn-save-{key}",
                                                    extra_enabled=lambda: can_edit_reason() == "").props(
                     remove="flat").props("outline color=dmr-action-text")  # 次要紧凑：描边，保留 dense
                 _attr(save_button, "aria-describedby", name.html_id)
                 buttons.append(save_button)
+                if EV.is_engine(controller.state, controller.env_hint) and row.nullable:
+                    # 引擎模式的可空项：「清空」提交 null（现值置空）
+                    async def clear(row=row, current=current, message=message) -> None:
+                        if row.key in saving:
+                            return
+                        if not await ask_engine_second(row, None, True):  # 第二阶段：清空也弹确认框（WP-18）
+                            return
+                        saving.add(row.key)
+                        try:
+                            outcome = await actions.set_config(row.key, None)
+                        finally:
+                            saving.discard(row.key)
+                        if outcome.ok:
+                            current_value[0] = outcome.result.get("new")
+                            current.set_text(C.format_row_value(row, outcome.result.get("new")))
+                            applies = outcome.result.get("applies")
+                            message.set_text(tr("已保存：{applies}").format(applies=applies)
+                                             if isinstance(applies, str) and applies else tr("已保存"))
+                        else:
+                            message.set_text(outcome.text)
+                        show_engine_warnings(warnings_label, outcome)  # N8
+
+                    clear_button = shell.utility_button(tr(EV.CLEAR_TEXT), clear, f"btn-clear-{key}",
+                                                        extra_enabled=lambda: can_edit_reason() == "").props(
+                        remove="flat").props("outline color=dmr-action-text")
+                    _attr(clear_button, "aria-describedby", name.html_id)
+                    buttons.append(clear_button)
                 unsaved = ui.label(tr(UNSAVED_TEXT)).classes("dmr-cfg-unsaved").mark(f"cfg-unsaved-{key}")  # P-14
+            if engine_field_kind(row) and row.kind == "symbol_amounts":
+                build_engine_amounts_extras(row, current_value)
 
         def refresh_unsaved() -> None:
             """输入值与当前值（或上次保存成功的输入）不同就显示「未保存」，卡片加警示左条；相同就收起。"""
-            changed = comparable(row, field.value) != comparable(row, saved[0])
+            changed = comparable(row, field_value(row, field.value)) != comparable(row, field_value(row, saved[0]))
             unsaved.set_visibility(changed)
             if changed:
                 card.classes(add="dmr-cfg-item-unsaved")
@@ -285,9 +523,15 @@ def build(shell: Shell) -> None:
         nav_links.clear()
         shown.clear()
         unsaved_keys.clear()
+        dynamic.clear()
         switch = C.deploy_switch_on(controller.state)
         state["switch"] = switch
-        groups = C.config_groups(items, deploy_switch=switch)
+        if EV.is_engine(controller.state, controller.env_hint):
+            # 引擎模式：只显示 engine_used 为真的项，「引擎」一组排最前；按当前账号的生效角色置灰
+            state["role"] = EV.effective_role(controller.state)
+            groups = EV.engine_config_groups(items, role=state["role"])
+        else:
+            groups = C.config_groups(items, deploy_switch=switch)
         for index, group in enumerate(groups):
             with container:
                 heading = tr("{group}（{count}）").format(group=group.name, count=len(group.rows))
@@ -295,6 +539,8 @@ def build(shell: Shell) -> None:
                     box.root.classes("dmr-cfg-panel")
                     title = box.title.classes("dmr-cfg-group-title").props("lang=zh-CN")  # 组名是内核原文
                     title.mark(f"cfg-group-{index}-title cfg-group-title-{index}")
+                    if EV.is_engine(controller.state, controller.env_hint) and group.name == EV.ENGINE_GROUP:
+                        build_engine_version_line()  # 第二阶段 C-2 第 2 条：引擎分区顶部「设置版本：已写…，引擎已读…」
                     section = build_m3_section(group, switch) if group.name in C.READONLY_GROUPS else None
                     cards = [(row, build_row(row)) for row in group.rows]
             with nav_links:  # P-14 锚点：页内链接指向分组标题，点了由浏览器滚过去（STYLE_TAG 给标题留出固定页眉的高度）
@@ -308,8 +554,13 @@ def build(shell: Shell) -> None:
 
     def update() -> None:
         reason.set_text(can_edit_reason())
+        for refresh in list(dynamic):  # 第二阶段：随 /state 变的几行
+            refresh()
         if state["loaded"] and C.deploy_switch_on(controller.state) != state["switch"]:
             state["loaded"] = False  # 部署级开关变了：按新的可改状态重画
+        if (state["loaded"] and EV.is_engine(controller.state, controller.env_hint)
+                and EV.effective_role(controller.state) != state["role"]):
+            state["loaded"] = False  # 引擎模式：当前账号的角色变了（换了账号）：按新角色重画
         if (not state["loaded"] and not state["loading"] and not controller.link.status.lost
                 and shell.console.clock.now_ms() >= state["retry_ms"]):
             asyncio.ensure_future(load())

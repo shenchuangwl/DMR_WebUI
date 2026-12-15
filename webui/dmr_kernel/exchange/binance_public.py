@@ -152,7 +152,8 @@ def _instrument(market: Any) -> Instrument:
         contract_type=_text(info, "contractType"), status=_text(info, "status"),
         tick_size=_positive(price, "tickSize"), step_size=_positive(lot, "stepSize"), min_qty=_decimal(lot, "minQty"),
         min_notional=_decimal(notional, "notional"), market_step_size=_decimal_opt(market_lot, "stepSize"),
-        market_max_qty=_decimal_opt(market_lot, "maxQty"), onboard_ms=_int_opt(info, "onboardDate"))
+        market_max_qty=_decimal_opt(market_lot, "maxQty"), onboard_ms=_int_opt(info, "onboardDate"),
+        delivery_ms=_int_opt(info, "deliveryDate"))
 
 
 def _parse_instruments(markets: Any) -> list[Instrument]:

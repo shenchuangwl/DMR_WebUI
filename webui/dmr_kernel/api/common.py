@@ -28,7 +28,7 @@ class Principal:
 
     @classmethod
     def cli(cls) -> "Principal":
-        return cls(kind="cli", operator=CLI_OPERATOR)
+        return cls(kind="cli", operator=CLI_OPERATOR, role="developer")  # 本机令牌算项目总开发师（只在引擎模式判角色）
 
 
 @dataclass(frozen=True)

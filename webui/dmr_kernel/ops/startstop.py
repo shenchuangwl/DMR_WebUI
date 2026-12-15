@@ -23,10 +23,20 @@
   （共享枚举里还没有 RECOVER，已向主线提出追加；有了就自动改用），``scope="recover"``。
 - 启动与停止串行（一把锁）；整个操作放进受保护的任务里，调用方断开也做完。
 - 停止只关闸：已有仓的止损更新、信号平仓不经过开仓闸（协调者对非开仓意图不看闸），所以照常。
+
+引擎模式（``deps.engine`` 不是 None）下 ``start``、``stop`` 第一句就转到 ``_start_engine``、``_stop_engine``，上面的自检不用：
+- 启动：六项自检取自引擎（``deps.engine.start_checks``：引擎账本、心跳、引擎自检、模型一致、已解锁、设置文件），一项不过就
+  409 带 ``checks``、闸不开。全过：先把自检时看到的引擎启动编号交给监视作基线，再开闸，再立即重写设置文件；
+  设置文件没有落盘、或这一次落盘的不是「合格且闸为运行中」（被强制写成已停止，或有不合格项），就把闸退回已停止，
+  操作记为失败。引擎是真实模式时需要重新输入口令。
+- 停止：关闸、立即重写设置文件，不产生指令，也不看引擎链路（引擎失联、账本读不到时照样能停）。结果
+  ``{"gate":"stopped","cancelled_open_orders":0,"managed_remaining":引擎持仓数或 None,"settings_written":是否落盘}``；
+  没有落盘时操作记为 ``partial`` 并带 ``write_error``。``close_all=True`` 照旧另起一键全平（引擎模式装的是 ``EngineCloseAll``）。
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
 from typing import Any
@@ -49,6 +59,8 @@ from dmr_kernel.ops.common import (
     run_protected,
     stale_version,
 )
+
+from dmr_kernel.ops.common import forbidden  # 引擎模式的启动用；单列一行，上面的不动
 
 log = logging.getLogger(__name__)
 
@@ -210,6 +222,8 @@ class StartStop:
 
     async def start(self, caller: Caller, *, op_id: str, model_version: int, password: str | None = None,
                     verify: Verifier | None = None) -> dict[str, Any]:
+        if self._deps.engine is not None:  # 引擎模式
+            return await run_protected(self._start_engine(caller, op_id, model_version, password, verify))
         return await run_protected(self._start(caller, op_id, model_version, password, verify))
 
     async def _start(self, caller: Caller, op_id: str, model_version: int, password: str | None,
@@ -262,6 +276,8 @@ class StartStop:
 
     async def stop(self, caller: Caller, *, op_id: str, model_version: int, close_all: bool = False,
                    password: str | None = None, verify: Verifier | None = None) -> dict[str, Any]:
+        if self._deps.engine is not None:  # 引擎模式
+            return await run_protected(self._stop_engine(caller, op_id, model_version, close_all, password, verify))
         return await run_protected(self._stop(caller, op_id, model_version, close_all, password, verify))
 
     async def _stop(self, caller: Caller, op_id: str, model_version: int, close_all: bool, password: str | None,
@@ -326,6 +342,137 @@ class StartStop:
             return OperationStatus.PARTIAL
         return status
 
+    # ================================================================ 引擎模式的启动、停止
+
+    async def _start_engine(self, caller: Caller, op_id: str, model_version: int, password: str | None,
+                            verify: Verifier | None) -> dict[str, Any]:
+        """引擎模式的启动：自检取自引擎；全过才开闸，开闸后立即重写设置文件。"""
+        deps = self._deps
+        engine = deps.engine
+        async with self._lock:
+            model = deps.modelstate.current().active_model
+            checks, snap = await engine.start_checks(model)  # 现读；读不到账本时 snap.available 为假
+            rescue_channel = getattr(engine, "rescue", None)  # X1 §3.8：通道在运行时不能启动（不占操作号）
+            if rescue_channel is not None and await rescue_channel.blocking() is not None:
+                raise not_allowed(RESCUE_START_REFUSAL)
+            # 按「不是演练」判（P4 §13.0 N8）：账本读得到而模式不是 dry（含 LIVE 这类写法、模式缺失）一律当真实模式。
+            # 账本读不到时模式无从知道，但自检必然不过，走不到开闸
+            engine_mode = snap.state.get("mode") if snap.available else None
+            engine_live = bool(snap.available and engine_mode != "dry")
+            if engine_live and not caller.is_session:
+                # 真实模式的启动要重输口令，本机令牌没有口令：不能代按（先于准入：不占操作号、不进操作记录）
+                log.warning("引擎是真实模式（模式 %s），拒绝本机令牌的启动：操作人 %s，操作号 %s", engine_mode,
+                            caller.operator, op_id)
+                if engine_mode == "live":
+                    raise forbidden("引擎是真实模式：启动必须由项目总开发师登录后在网页上按，并输入口令；本机令牌不能代按")
+                raise forbidden(f"引擎的模式不是演练（{engine_mode if engine_mode is not None else '没有写模式'}），"
+                                f"按真实模式处理：启动必须由项目总开发师登录后在网页上按，并输入口令；本机令牌不能代按")
+            admission = await admit(deps, caller, op_id=op_id, op_type=OperationType.START, allowed_key="start",
+                                    model_version=model_version, reauth=engine_live, password=password, verify=verify,
+                                    scope=model.value, params={"model": model.value},
+                                    role_required=configdefs.ROLE_DEVELOPER)
+            if not admission.is_new:
+                return response_of(admission.record)
+            failed = [c for c in checks if not c["ok"]]
+            if failed:
+                await finish_op(deps, op_id, OperationStatus.REJECTED, {"checks": checks})
+                raise not_allowed("启动自检未通过：" + "；".join(c["detail"] for c in failed), checks=checks)
+            try:
+                # 先交基线、后开闸：开闸一成功写入器就会拿基线去比，基线必须已经是自检时看到的这个引擎进程
+                engine.watch.note_boot(snap.pointer.boot_id)
+                await deps.modelstate.set_gate(Gate.RUNNING, reason=f"启动（操作 {op_id}，{caller.operator}）",
+                                               expected_version=model_version)
+            except StaleVersion as exc:
+                await finish_op(deps, op_id, OperationStatus.REJECTED, {"message": str(exc)})
+                raise stale_version(str(exc)) from None
+            except BaseException as exc:
+                await self._fail(op_id, exc)
+                raise
+            try:
+                wrote = await engine.writer.write_now()
+                written = engine.writer.status  # 紧跟着取（中间没有 await）：就是刚才这一次落盘的状态
+                landed = engine.writer.last_values  # 同上：引擎实际拿到的值（P4 §4.9：闸必须真的是运行中）
+                if wrote and written.get("settings_ok") is True and landed is not None and landed.gate == "running":
+                    record = await finish_op(deps, op_id, OperationStatus.SUCCEEDED, {
+                        "gate": "running", "model": model.value, "checks": checks,
+                        "settings_version": engine.writer.status.get("settings_version"),
+                        "engine_mode": snap.state.get("mode")})
+                elif wrote:
+                    # 文件写了，但这一次不是「合格且闸为运行中」（被 boot_guard 强制成已停止，或有不合格项）：照写不进去那样撤回
+                    await deps.modelstate.set_gate(Gate.STOPPED, reason="写给引擎的设置不是运行中，启动撤回")
+                    await engine.writer.write_now()  # 把已停止再写一遍；这一遍没写成也不抛
+                    problem = written.get("settings_problem")
+                    message = (f"写给引擎的设置没有按运行中落盘（{problem}），开仓闸已退回已停止" if problem else
+                               "开仓闸在写给引擎之前已被关闭（引擎监视或另一个操作），启动没有生效，请看告警后重试")
+                    record = await finish_op(deps, op_id, OperationStatus.FAILED, {
+                        "gate": "stopped", "checks": checks, "message": message})
+                else:
+                    await deps.modelstate.set_gate(Gate.STOPPED, reason="设置文件写不进去，启动撤回")
+                    record = await finish_op(deps, op_id, OperationStatus.FAILED, {
+                        "gate": "stopped", "checks": checks, "message": "设置文件写不进去，开仓闸已退回已停止"})
+            except BaseException as exc:
+                with contextlib.suppress(Exception):  # 开闸之后出错：把闸退回，不留下「操作失败而闸开着」
+                    await deps.modelstate.set_gate(Gate.STOPPED, reason="启动出错，开仓闸退回已停止")
+                await self._fail(op_id, exc)
+                raise
+            return response_of(record)
+
+    async def _stop_engine(self, caller: Caller, op_id: str, model_version: int, close_all: bool,
+                           password: str | None, verify: Verifier | None) -> dict[str, Any]:
+        """引擎模式的停止：关闸、立即重写设置文件。不产生指令，没有任何和引擎链路有关的预检。"""
+        deps = self._deps
+        engine = deps.engine
+        module = None
+
+        async def need_close_all_module(state: ModelStateSnapshot, position: Any) -> None:
+            nonlocal module
+            module = load_close_all(deps)
+            if module is None:
+                raise not_implemented("一键全平尚未提供，不能「停止并全部平仓」；可以只停止")
+
+        async with self._lock:
+            model = deps.modelstate.current().active_model
+            op_type = OperationType.STOP_AND_CLOSE_ALL if close_all else OperationType.STOP
+            admission = await admit(
+                deps, caller, op_id=op_id, op_type=op_type, allowed_key="stop", model_version=model_version,
+                reauth=close_all, password=password, verify=verify, scope=model.value, params={"close_all": close_all},
+                precheck=need_close_all_module if close_all else None)
+            if not admission.is_new:
+                return response_of(admission.record)
+            try:
+                snapshot = await deps.modelstate.set_gate(
+                    Gate.STOPPED, reason=f"停止（操作 {op_id}，{caller.operator}）", expected_version=model_version)
+            except StaleVersion as exc:
+                await finish_op(deps, op_id, OperationStatus.REJECTED, {"message": str(exc)})
+                raise stale_version(str(exc)) from None
+            except BaseException as exc:
+                await self._fail(op_id, exc)
+                raise
+            try:
+                wrote = bool(await engine.writer.write_now())
+                result: dict[str, Any] = {"gate": "stopped", "cancelled_open_orders": 0,
+                                          "managed_remaining": await self._engine_held(), "settings_written": wrote}
+                status = OperationStatus.SUCCEEDED
+                if not wrote:
+                    result["write_error"] = "开仓闸已关闭，但设置文件没有写成；引擎最迟 60 秒后会因设置过期停止新开仓"
+                    status = OperationStatus.PARTIAL
+                if close_all:
+                    status = await self._hand_over(caller, module, op_id, snapshot, result, status)
+                record = await finish_op(deps, op_id, status, result)
+            except BaseException as exc:
+                await self._fail(op_id, exc)
+                raise
+            return response_of(record)
+
+    async def _engine_held(self) -> int | None:
+        """引擎记录的持仓数；引擎账本读不到是 None（停止不因此失败）。"""
+        try:
+            snap = await self._deps.engine.snapshot(max_age_ms=0)  # 现读：答复里的数是停止这一刻的
+        except Exception:
+            log.exception("停止时读引擎持仓数出错")
+            return None
+        return len(snap.positions) if snap.available else None
+
     # ================================================================ 重新恢复
 
     async def recover(self, caller: Caller, *, op_id: str) -> dict[str, Any]:
@@ -363,3 +510,8 @@ class StartStop:
 
 def _is_legacy(client_id: str | None) -> bool:
     return ids.parse_client_id(client_id).origin is OrderOrigin.LEGACY
+
+
+# X1 §3.8：应急平仓通道在运行（启动中、运行中、卡住）时「启动」的拒绝文字
+RESCUE_START_REFUSAL = ("应急平仓通道正在运行，不能启动。等它退出（空闲约 3 分钟后自动退出）、引擎重新启动并自检通过之后"
+                        "再按启动")

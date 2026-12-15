@@ -3,6 +3,8 @@
 数据源暂时没有（名单同步没有接入、对账还没跑过、没收到过账户快照……）时，对应对象给 ``known: false`` 与原因，不省略字段、
 不编造值。``list`` 取名单同步的当前视图（``ListSync.current()``）：装配层把取视图的函数挂在 ``ctx.list_view``（返回视图或 None），
 每次请求现取。``model3`` 是模型 3 的形态、AI 档、执行档、总闸与部署级开关（启动一律被拒，``start_refusal`` 写明原因）。``allowed`` 原样来自 ``core.modelstate.allowed_operations``，``button_meanings`` 来自当前生效模型。
+
+引擎模式（调用方给了 ``engine``）：由引擎数据决定的那几组改取引擎账本，多一个顶层键 ``engine``，见 ``_build_engine_state``。
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from dmr_kernel.core.modelstate import (
     allowed_operations,
 )
 from dmr_kernel.core.configdefs import DEFINITIONS
+from dmr_kernel.core.configdefs import ROLE_LABELS, effective_role  # 引擎分支用；单列一行，上一行不动
 from dmr_kernel.core.types import Environment, Model, RunMode
 
 __all__ = ["build_state"]
@@ -110,7 +113,10 @@ def _flag(known: Any, key: str, value: Any, reason: str) -> dict[str, Any]:
     return {"known": True, key: value}
 
 
-async def build_state(ctx: ApiContext, services: Services, principal: Principal) -> dict[str, Any]:
+async def build_state(ctx: ApiContext, services: Services, principal: Principal, *,
+                      engine: Any = None) -> dict[str, Any]:
+    if engine is not None:  # 引擎模式（装配层给了门面对象）：另一套数据来源，见 _build_engine_state
+        return await _build_engine_state(ctx, services, principal, engine)
     now = ctx.clock.now_ms()
     snap = ctx.modelstate.current()
     live = services.live
@@ -142,5 +148,77 @@ async def build_state(ctx: ApiContext, services: Services, principal: Principal)
         "seat": await services.seat.view(principal),
         "me": {"operator": principal.operator, "principal": principal.kind,
                "reauth_valid_until_ms": services.auth.reauth_valid_until(principal)},
+    }
+    return jsonable(state)
+
+
+async def _build_engine_state(ctx: ApiContext, services: Services, principal: Principal, engine: Any) -> dict[str, Any]:
+    """引擎模式的 ``/state``：21 个顶层键，前 20 个的名字和顺序同缺省模式，``engine`` 排在最后。
+
+    交易由引擎做，所以账户、持仓数、数据流、对账、持仓模式、风控、上限这几组都取自引擎账本的同一份快照
+    （``bridge.views.engine_state_fields``）；引擎账本里没有的字段填 null，不编造。``list`` 取自名单判定的唯一出口，
+    和写给引擎的名单文件是同一个结论。``model``、``model3``、``seat``、``me`` 和头部几个键仍是内核自己的。
+    不读登记簿、风控闸、上限（引擎模式不装配它们）。"""
+    import dataclasses
+
+    from dmr_kernel.bridge import views as engine_views
+
+    now = ctx.clock.now_ms()
+    snap = ctx.modelstate.current()
+    heartbeat_ms = await asyncio.to_thread(_read_heartbeat, ctx.heartbeat_file)
+    engine_snap = await engine.snapshot()
+    content, view = await engine.watchlist()
+    written = engine.writer.last_values  # 最近一次落盘的那组值，也就是引擎实际拿到的设置；从没写成过是 None
+    effective = None if written is None else dataclasses.asdict(written)
+    if effective is not None:  # 第二阶段 K-2 第 5 条：单币种金额表由二元组换成 {代码: 金额}（同设置文件的写法）
+        effective["trade_notional_by_symbol"] = {code: amount for code, amount in written.trade_notional_by_symbol}
+    fields = engine_views.engine_state_fields(
+        engine_snap, now_ms=now, writer_status=engine.writer.status, effective=effective,
+        active_model=snap.active_model, kernel_boot_id=engine.kernel_boot_id, bridge_dir=str(engine.layout.root),
+        max_symbols=ctx.config.get("max_symbols"), leverage_cap=None if written is None else written.leverage_cap)
+    rescue_channel = getattr(engine, "rescue", None)  # X1 §3.10：通道开关设了才有 engine.rescue 这个键
+    if rescue_channel is not None:
+        try:
+            fields["engine"]["rescue"] = await rescue_channel.view()
+        except Exception as exc:  # view 本来不抛；再兜一层，不让 /state 失败
+            import logging
+
+            logging.getLogger(__name__).exception("/state：应急平仓通道的视图出错")
+            manual = getattr(rescue_channel, "manual", False)
+            fields["engine"]["rescue"] = {
+                "configured": "manual" if manual else "unit",
+                "unit": None if manual else getattr(rescue_channel, "unit", None),
+                "engine_state": "unknown", "phase": "unavailable", "stage": getattr(rescue_channel, "stage", None),
+                "mode": None, "pid": None, "started_ms": None, "heartbeat_ms": None, "commands_done": None,
+                "idle_deadline_ms": None, "last": None, "message": type(exc).__name__}
+    allowed = _allowed(snap)
+    allowed.update(engine_views.engine_allowed_overrides())  # 逐仓接管的五项和中止：引擎模式恒为不允许
+    allowed.update(engine_views.engine_link_overrides(fields["engine"]["link"]))  # 引擎失联：启动、切换三项不允许
+    role = effective_role(principal.role)  # 生效角色：只有账号表里恰好是 developer 才是项目总开发师
+    allowed.update(engine_views.engine_role_overrides(role))  # 投资人：启动、切换三项置为不允许（页面据此置灰）
+    state = {
+        "env": ctx.settings.environment.value,
+        "standin": ctx.settings.environment is Environment.STANDIN,
+        "time_ms": now,
+        "heartbeat_ms": heartbeat_ms,
+        "kernel_version": ctx.kernel_version,
+        "model": _model(snap),
+        "model3": _model3(ctx),
+        "allowed": allowed,
+        "button_meanings": ctx.models[snap.active_model].button_meanings(),
+        "account": fields["account"],
+        "counts": fields["counts"],
+        "list": engine_views.list_fields(content, view),
+        "stream": fields["stream"],
+        "reconcile": fields["reconcile"],
+        "position_mode": fields["position_mode"],
+        "restrictions": fields["restrictions"],
+        "risk": fields["risk"],
+        "limits": fields["limits"],
+        "seat": await services.seat.view(principal),
+        "me": {"operator": principal.operator, "principal": principal.kind,
+               "reauth_valid_until_ms": services.auth.reauth_valid_until(principal),
+               "role": role, "role_label": ROLE_LABELS[role], "role_stored": principal.role},
+        "engine": fields["engine"],
     }
     return jsonable(state)

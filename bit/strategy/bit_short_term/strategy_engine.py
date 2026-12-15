@@ -11,18 +11,34 @@ from bit.config.feature_switches import FEATURE_SWITCHES, POSITION_CLAIM_CONFIG
 from bit.common.position_claim_manager import PositionClaimManager
 from bit.common.time_utils import TimeInfo, TimeSource, TimePriorityManager
 
+def _timeframe_seconds(timeframe):
+    """【多币种改造 BM-07】把周期字符串换算成秒，如 '30m' -> 1800、'2h' -> 7200；无法解析时返回 None。"""
+    try:
+        seconds = int(timeframe[:-1]) * {'m': 60, 'h': 3600, 'd': 86400, 'w': 604800}[timeframe[-1]]
+        return seconds if seconds > 0 else None
+    except Exception:
+        return None
+
 class ShortTermDMRStrategy:
     """短周期DMR12策略引擎（双时间框架DMR量化策略升级版）"""
     
-    def __init__(self, data_fetcher, order_executor, position_manager, risk_manager, long_term_data_fetcher=None):
+    # 【多币种改造 BM-01/BM-05/BM-06】类级缺省值：没有经过 __init__ 的对象（离线回归用 object.__new__ 建的）也按“未传入”处理
+    _config_injected = False
+    open_permit = None
+    event_sink = None
+
+    def __init__(self, data_fetcher, order_executor, position_manager, risk_manager, long_term_data_fetcher=None, config=None, open_permit=None, event_sink=None):
         self.data_fetcher = data_fetcher
         self.order_executor = order_executor
         self.position_manager = position_manager
         self.risk_manager = risk_manager
         self.long_term_data_fetcher = long_term_data_fetcher  # 长期数据获取器（用于DMR6趋势判断）
-        self.config = SHORT_TERM_CONFIG
+        self.config = config if config is not None else SHORT_TERM_CONFIG
+        self._config_injected = config is not None   # 【多币种改造 BM-01】True 表示由多币种引擎传入了逐币配置
+        self.open_permit = open_permit   # 【多币种改造 BM-05】开仓许可回调；None 表示不限制（单币种运行）
+        self.event_sink = event_sink     # 【多币种改造 BM-06】事件上报回调；None 表示不上报
         self.logger = setup_logger(
-            name='ShortTermStrategy',
+            name=f"ShortTermStrategy[{self.config['symbol']}]" if self._config_injected else 'ShortTermStrategy',  # 【多币种改造 BM-01】传入逐币配置时日志名带币种
             log_file=self.config['log_config']['log_file']
         )
 
@@ -46,10 +62,17 @@ class ShortTermDMRStrategy:
         current_file = os.path.abspath(__file__)
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(current_file))))
         data_dir = os.path.join(project_root, 'bit', 'data', 'bit_positions')
+        # 【多币种改造 BM-07】配置里有 data_root 时，持仓记录、DMR前值、止损记录改放到它下面的 bit_positions 目录
+        data_root = self.config.get('data_root')
+        if data_root:
+            data_dir = os.path.join(data_root, 'bit_positions')
         os.makedirs(data_dir, exist_ok=True)
         
         self.position_file = os.path.join(data_dir, f"bit_short_term_position_{safe_symbol}.json")
         self.reset_flag_file = os.path.join(data_dir, f"bit_short_term_reset.flag")
+        # 【多币种改造 BM-07】传入逐币配置时，重置标志文件名带币种（一个币一个标志）
+        if self._config_injected:
+            self.reset_flag_file = os.path.join(data_dir, f"bit_short_term_reset_{safe_symbol}.flag")
         self.dmr_state_file = os.path.join(data_dir, f"bit_short_term_dmr_state_{safe_symbol}.json")
         
         # 输出路径信息用于验证
@@ -171,7 +194,7 @@ class ShortTermDMRStrategy:
         """
         try:
             # 获取最新配置
-            latest_config = get_short_term_config()
+            latest_config = self.config if self._config_injected else get_short_term_config()  # 【多币种改造 BM-04】传入逐币配置时读 self.config
             signal_config = latest_config.get('signal_config', {})
 
             return {
@@ -261,6 +284,9 @@ class ShortTermDMRStrategy:
         """检测DMR穿越信号和状态纠错信号（双时间框架协调版）"""
         if len(df) < 1:
             self.logger.warning("数据不足，无法检测信号（需要至少1条记录）")
+            # 【多币种改造 BM-06】上报信号事件（只记录）
+            self._emit_event('signal', prev_dmr=None, dmr=None, long_trend=None, long_dmr=None, cross_signal=None,
+                             final_signal=None, correction_signal=None, signal=None, source=None)
             return None
 
         current_dmr = df[f'dmr_{self.dmr_period}'].iloc[-1]
@@ -321,6 +347,11 @@ class ShortTermDMRStrategy:
         # 保存当前DMR值作为下次执行的前值
         self._save_dmr_state(current_dmr)
 
+        # 【多币种改造 BM-06】上报信号事件（只记录，不参与判断）
+        self._emit_event('signal', prev_dmr=previous_dmr, dmr=current_dmr, long_trend=long_term_trend,
+                         long_dmr=getattr(self, 'last_long_dmr_value', None), cross_signal=crossover_signal,
+                         final_signal=final_signal, correction_signal=correction_signal, signal=signal,
+                         source='cross' if final_signal else ('correction' if correction_signal else None))
         return signal
 
     def _coordinate_dual_timeframe_signal(self, short_signal, long_trend):
@@ -414,6 +445,31 @@ class ShortTermDMRStrategy:
 
         return None
     
+    def _ask_open_permit(self, side, price, quantity, signal):
+        """【多币种改造 BM-05】询问开仓许可。未传入 open_permit 时恒为允许；许可出错时按不允许处理。"""
+        if self.open_permit is None:
+            return True, ''
+        try:
+            allowed, reason = self.open_permit(
+                self.config['symbol'], side, self.config['position_size'],
+                {'program': 'short_term', 'signal': signal, 'price': price, 'quantity': quantity})
+            return bool(allowed), str(reason or '')
+        except Exception as e:
+            self.logger.error(f"开仓许可检查出错，按不允许处理: {e}")
+            return False, 'permit_error'
+
+    def _emit_event(self, kind, **payload):
+        """【多币种改造 BM-06】上报事件（只记录，不参与任何判断）。未传入 event_sink 时什么也不做；回调出错不影响策略。"""
+        if self.event_sink is None:
+            return
+        try:
+            payload.setdefault('symbol', self.config['symbol'])
+            payload.setdefault('program', 'short_term')
+            payload.setdefault('timeframe', self.config['timeframe'])
+            self.event_sink(kind, payload)
+        except Exception as e:
+            self.logger.debug(f"事件上报失败(已忽略): {e}")
+
     def execute_signal(self, signal, current_price):
         """
         执行交易信号（双时间框架协调版）
@@ -454,17 +510,34 @@ class ShortTermDMRStrategy:
                         return
                     # 平仓成功后立即清理持仓记录，避免随后开仓失败时残留旧方向记录
                     self._reset_position_state()
+                    # 【多币种改造 BM-06】上报平仓事件（只记录）
+                    self._emit_event('close', side='short', quantity=strategy_position['amount'], price=current_price, signal=signal,
+                                     reason='reverse', order_id=close_order.get('id') if isinstance(close_order, dict) else None)
 
                 # 与长周期一致：允许平旧仓，但模型2不得自动开反向仓。
                 if not self.auto_open_enabled:
                     self.logger.warning("⚠️  当前模型禁用自动开仓（模型2），跳过开多操作")
                     return
 
+                # 【多币种改造 BM-05】开仓许可：只在多币种引擎传入 open_permit 时生效；只限制新开仓，前面的平仓不受影响
+                if self.open_permit is not None:
+                    permit_ok, permit_reason = self._ask_open_permit('long', current_price, trade_quantity, signal)
+                    if not permit_ok:
+                        self.logger.warning(f"⏸️ 开仓许可未通过（{permit_reason}），跳过开多操作")
+                        self._emit_event('open_denied', side='long', reason=permit_reason, signal=signal)
+                        return
+
                 # 开多仓
                 self.logger.info("短周期策略：执行开多操作")
                 order, time_info = self.order_executor.open_long(current_price, trade_quantity)
                 if order:
                     self._update_strategy_position('long', trade_quantity, current_price, time_info=time_info)
+                    # 【多币种改造 BM-06】上报开仓事件（只记录）
+                    self._emit_event('open', side='long', quantity=trade_quantity, price=current_price, signal=signal,
+                                     order_id=order.get('id') if isinstance(order, dict) else None)
+                else:
+                    # 【多币种改造 BM-06】开仓单没有下成：原逻辑不做任何处理，这里只上报
+                    self._emit_event('open_failed', side='long', quantity=trade_quantity, price=current_price, signal=signal)
 
             elif signal == 'CLOSE_LONG':
                 # 双时间框架新增：仅平多仓，不开空仓
@@ -475,6 +548,9 @@ class ShortTermDMRStrategy:
                         self.logger.error("短周期策略：平多订单未成功提交，保留持仓状态，等待下一周期重试")
                         return
                     self._reset_position_state()
+                    # 【多币种改造 BM-06】上报平仓事件（只记录）
+                    self._emit_event('close', side='long', quantity=strategy_position['amount'], price=current_price, signal=signal,
+                                     reason='signal', order_id=close_order.get('id') if isinstance(close_order, dict) else None)
                 else:
                     self.logger.info("短周期策略：无多仓可平，跳过平多操作")
                 return
@@ -488,6 +564,9 @@ class ShortTermDMRStrategy:
                         self.logger.error("短周期策略：平空订单未成功提交，保留持仓状态，等待下一周期重试")
                         return
                     self._reset_position_state()
+                    # 【多币种改造 BM-06】上报平仓事件（只记录）
+                    self._emit_event('close', side='short', quantity=strategy_position['amount'], price=current_price, signal=signal,
+                                     reason='signal', order_id=close_order.get('id') if isinstance(close_order, dict) else None)
                 else:
                     self.logger.info("短周期策略：无空仓可平，跳过平空操作")
                 return
@@ -519,17 +598,34 @@ class ShortTermDMRStrategy:
                         return
                     # 平仓成功后立即清理持仓记录，避免随后开仓失败时残留旧方向记录
                     self._reset_position_state()
+                    # 【多币种改造 BM-06】上报平仓事件（只记录）
+                    self._emit_event('close', side='long', quantity=strategy_position['amount'], price=current_price, signal=signal,
+                                     reason='reverse', order_id=close_order.get('id') if isinstance(close_order, dict) else None)
                 
                 # 与长周期一致：直接调用 execute_signal 也必须遵守开仓开关。
                 if not self.auto_open_enabled:
                     self.logger.warning("⚠️  当前模型禁用自动开仓（模型2），跳过开空操作")
                     return
 
+                # 【多币种改造 BM-05】开仓许可：只在多币种引擎传入 open_permit 时生效；只限制新开仓，前面的平仓不受影响
+                if self.open_permit is not None:
+                    permit_ok, permit_reason = self._ask_open_permit('short', current_price, trade_quantity, signal)
+                    if not permit_ok:
+                        self.logger.warning(f"⏸️ 开仓许可未通过（{permit_reason}），跳过开空操作")
+                        self._emit_event('open_denied', side='short', reason=permit_reason, signal=signal)
+                        return
+
                 # 开空仓
                 self.logger.info("短周期策略：执行开空操作")
                 order, time_info = self.order_executor.open_short(current_price, trade_quantity)
                 if order:
                     self._update_strategy_position('short', trade_quantity, current_price, time_info=time_info)
+                    # 【多币种改造 BM-06】上报开仓事件（只记录）
+                    self._emit_event('open', side='short', quantity=trade_quantity, price=current_price, signal=signal,
+                                     order_id=order.get('id') if isinstance(order, dict) else None)
+                else:
+                    # 【多币种改造 BM-06】开仓单没有下成：原逻辑不做任何处理，这里只上报
+                    self._emit_event('open_failed', side='short', quantity=trade_quantity, price=current_price, signal=signal)
                 
         except Exception as e:
             self.logger.error(f"短周期策略执行信号失败: {e}", exc_info=True)
@@ -682,6 +778,9 @@ class ShortTermDMRStrategy:
                             
                             # 重置持仓状态
                             self._reset_position_state()
+                            # 【多币种改造 BM-06】上报止损平仓事件（只记录）
+                            self._emit_event('stop_close', side=side, quantity=position_amount, price=current_price, stop_price=stop_loss,
+                                             order_id=close_order.get('id') if isinstance(close_order, dict) else None)
                             
                             self.logger.warning("✓ 移动止损平仓完成，所有持仓状态已清理")
                             self.logger.warning("="*60)
@@ -815,10 +914,19 @@ class ShortTermDMRStrategy:
                 'order_id': position_data.get('order_id'),
                 'infer_method': position_data.get('infer_method')
             }
+            # 【多币种改造 BM-07】传入逐币配置时，接管生成的持仓记录同样带上两个周期字段（不让这个写入口丢字段）
+            if self._config_injected:
+                self.strategy_position['timeframe_short'] = self.config['timeframe']
+                self.strategy_position['timeframe_long'] = getattr(self.long_term_data_fetcher, 'timeframe', None)
             
             # 保存持仓快照文件
             self._save_strategy_position()
             self.logger.info(f"✅ 持仓快照文件已创建: {self.position_file}")
+            # 【多币种改造 BM-06】上报接管事件（只记录）
+            claimed_entry_time = position_data.get('entry_time')
+            self._emit_event('claim', side=side, quantity=position_data['amount'], entry_price=position_data['entry_price'],
+                             entry_time=None if claimed_entry_time is None else str(claimed_entry_time),
+                             source=position_data.get('source'))
             
         except Exception as e:
             self.logger.error(f"❌ 创建持仓快照文件失败: {e}")
@@ -839,6 +947,10 @@ class ShortTermDMRStrategy:
             'entry_price': price,
             'timestamp': datetime.now()
         }
+        # 【多币种改造 BM-07】传入逐币配置时，持仓记录多写开仓时的短周期和长周期；未传入时记录内容不变
+        if self._config_injected:
+            self.strategy_position['timeframe_short'] = self.config['timeframe']
+            self.strategy_position['timeframe_long'] = getattr(self.long_term_data_fetcher, 'timeframe', None)
         # 可以选择持久化到文件
         self._save_strategy_position()
         
@@ -894,6 +1006,9 @@ class ShortTermDMRStrategy:
             # 可以将认领信息保存到文件或数据库中，方便后续分析
             safe_symbol = self.config['symbol'].replace('/', '_')
             claim_file = f"data/claims/short_term_claim_{safe_symbol}.json"
+            # 【多币种改造 BM-07】配置里有 data_root 时，认领记录改放到它下面的 claims 目录
+            if self.config.get('data_root'):
+                claim_file = os.path.join(self.config.get('data_root'), 'claims', f"short_term_claim_{safe_symbol}.json")
             
             # 确保目录存在
             os.makedirs(os.path.dirname(claim_file), exist_ok=True)
@@ -945,6 +1060,13 @@ class ShortTermDMRStrategy:
                     self.logger.info(f"从文件加载DMR状态成功: 上次DMR{self.dmr_period}值 = {self.last_dmr_value:.6f}")
                 else:
                     self.logger.info("DMR状态文件存在但无有效数据，初始化为None")
+                # 【多币种改造 BM-07】传入逐币配置时：前值的保存时间距现在超过 1.5 个短周期，按没有前值处理（与首次运行一致）
+                if self._config_injected and self.last_dmr_value is not None:
+                    tf_seconds = _timeframe_seconds(self.config['timeframe'])
+                    saved_ts = dmr_state.get('timestamp')
+                    if tf_seconds and isinstance(saved_ts, (int, float)) and time.time() - saved_ts > 1.5 * tf_seconds:
+                        self.logger.info(f"DMR前值保存于 {time.time() - saved_ts:.0f} 秒前，超过 1.5 个短周期（{self.config['timeframe']}），按没有前值处理")
+                        self.last_dmr_value = None
         except (FileNotFoundError, json.JSONDecodeError):
             self.last_dmr_value = None
             self.logger.info("DMR状态文件不存在或无效，初始化为None")

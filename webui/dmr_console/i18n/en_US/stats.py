@@ -55,6 +55,31 @@ MESSAGES: dict[str, str | tuple[str, str]] = {
     "不提供夏普比率：内核没有权益时间序列，按逐笔净盈亏算出的比率不能代表账户层面的风险调整收益。":
         "No Sharpe ratio is provided: the kernel has no equity time series, and a ratio computed from per-trade net PnL "
         "would not represent account-level risk-adjusted return.",
+    # 引擎模式的口径说明（第二阶段 C-6 第 4 条，审查 C-V-1）：第 2、3、5、7 条换成下面的写法
+    "派生指标里的最大回撤由内核按所选区间的全部已平仓交易计算：累计净盈亏按平仓时间从早到晚累加，起点为 0，回撤是累计净盈亏低于此前最高点"
+    "（含起点）的差额，取最深的一次，单位 USDT。其余派生指标与图表由控制台按逐笔数据计算（Decimal），累计净盈亏图的阴影是按这些逐笔数据"
+    "算出的最大回撤区间。":
+        "In the derived metrics, the maximum drawdown is computed by the kernel from all closed trades in the selected range: "
+        "cumulative net PnL adds up trades in order of close time, starting from 0; drawdown is how far cumulative net PnL is "
+        "below its previous high (including the start), and the deepest one is taken, in USDT. The other derived metrics and "
+        "the charts are computed by the console from per-trade data (Decimal); the shaded area in the cumulative net PnL chart "
+        "is the maximum drawdown period computed from that per-trade data.",
+    "最长连续亏损由内核按所选区间的全部已平仓交易计算：按平仓时间顺序，净盈亏小于 0 的交易连续出现的最多笔数，净盈亏不小于 0 的交易打断"
+    "连续。平均每笔净盈亏 = 内核净盈亏合计 ÷ 笔数；盈利笔均值与亏损笔均值取净盈亏大于 0、小于 0 的交易的平均值（内核没有给出，由控制台按"
+    "逐笔数据计算）。":
+        "The longest losing streak is computed by the kernel from all closed trades in the selected range: the largest number "
+        "of consecutive trades with net PnL below 0, in order of close time; a trade with net PnL of 0 or more ends the streak. "
+        "Average net PnL per trade = total net PnL from the kernel ÷ trade count. Average win and average loss are the means of "
+        "trades with net PnL above 0 and below 0 (the kernel does not provide them; the console computes them from per-trade "
+        "data).",
+    "逐笔数据一次最多取 {limit} 笔（内核单次上限）；超出时除最大回撤、最长连续亏损外，派生指标与图表只含最近的交易，页面上会标明。笔数少于"
+    " {n} 笔时样本较少，仅供参考。":
+        "Up to {limit} trades are fetched at a time (the kernel limit per request); beyond that, the charts and the derived "
+        "metrics other than the maximum drawdown and the longest losing streak cover only the most recent trades, and the page "
+        "says so. With fewer than {n} trades the sample is small and for reference only.",
+    "不提供夏普比率：按逐笔净盈亏算出的比率不能代表账户层面的风险调整收益。":
+        "No Sharpe ratio is provided: a ratio computed from per-trade net PnL would not represent account-level risk-adjusted "
+        "return.",
     # ---------------------------------------------------------------- 统计页（pages/stats.py）
     "收益分析：已平仓交易的关键指标、累计净盈亏曲线与分组表现":
         "Return analysis: key metrics of closed trades, cumulative net PnL and performance by group",
@@ -96,4 +121,35 @@ MESSAGES: dict[str, str | tuple[str, str]] = {
     "净盈亏已扣除手续费和资金费；盈亏比 = 盈利交易平均净盈亏 ÷ |亏损交易平均净盈亏|；盈利率 = 净盈亏合计 ÷ 开仓名义金额合计。":
         "Net PnL is after fees and funding. Profit/loss ratio = average net PnL of winning trades ÷ |average net PnL of "
         "losing trades|. Return on notional = total net PnL ÷ total opening notional.",
+    # ---------------------------------------------------------------- 第二阶段（C-6）：引擎模式的统计口径、资金与执行、引擎分组
+    "演练：全部是估算，未扣手续费和资金费，没有滑点，止损单不触发":
+        "Dry run: all figures are estimates, without fees or funding, no slippage, stop orders never trigger",
+    "真实：实际 {actual} 笔、估算 {estimate} 笔；手续费未知 {fee} 笔、资金费未知 {funding} 笔":
+        "Live: {actual} actual and {estimate} estimated trades; fees unknown for {fee}, funding unknown for {funding}",
+    "未实现盈亏不含平仓手续费和未结算的资金费": "Unrealised PnL excludes closing fees and unsettled funding",
+    "资金与执行": "Capital and execution",
+    "利润因子": "Profit factor",
+    "逐笔最大回撤（USDT）": "Max trade-sequence drawdown (USDT)",
+    "权益最大回撤": "Max equity drawdown",
+    "区间净收益率": "Net return over the period",
+    "平均资金使用率": "Average capital usage",
+    "净收益率的资金口径待项目负责人确认（OD-20），暂按区间起点的总资金":
+        "The capital base for net return awaits the project owner (OD-20); the period-start capital is used for now",
+    "滑点（基点，不利为正）": "Slippage (bps, adverse positive)",
+    "触发→发出": "Trigger→sent",
+    "触发→回报": "Trigger→fill report",
+    "演练的成交价是模拟的，偏差只反映取价时刻不同": "Dry-run fills are simulated; deviations only reflect different price times",
+    "均值 {mean} · 中位 {p50} · 90 分位 {p90}": "mean {mean} · median {p50} · p90 {p90}",
+    "引擎分组": "Engine grouping",
+    "分组方式": "Group by",
+    "程序": "Program",
+    "周期": "Timeframe",
+    "平仓原因": "Exit reason",
+    "按日": "By day",
+    "按周": "By week",
+    "按月": "By month",
+    "权益曲线（最近 7 天）": "Equity curve (last 7 days)",
+    "最近 7 天没有账户快照": "No account snapshots in the last 7 days",
+    "权益曲线：{n} 个点，最新 {last} USDT": "Equity curve: {n} points, latest {last} USDT",
+    "权益曲线：{error}": "Equity curve: {error}",
 }

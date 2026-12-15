@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from fastapi.responses import RedirectResponse
 from nicegui import ui
 
+from dmr_console import engineviews as EV
 from dmr_console import strategyviews as S
 from dmr_console.app import TITLE, ConsoleUi
 from dmr_console.components import kit
@@ -235,6 +236,16 @@ def build(shell: Shell) -> None:
                     f_version = _Fact(tr("模型状态版本"), "strategy-current-version")
         current_panel.root.classes("dmr-strategy-current")
 
+        engine_params: dict[str, ui.label] = {}
+        if EV.is_engine(controller.state, controller.env_hint):
+            # 引擎模式（§6.4 策略页）：「当前参数」——引擎实际拿到的周期、单笔金额，DMR 周期、纠错阈值（控制台常量），固定说明
+            with kit.panel(tr("当前参数"), icon="o_tune", marker="strategy-engine-params"):
+                for row in EV.engine_strategy_params(controller.state):
+                    with ui.element("div").classes("dmr-eng-kv"):
+                        ui.label(row.label).classes("dmr-eng-kv__label")
+                        engine_params[row.key] = ui.label(row.text).classes("dmr-eng-kv__value").mark(
+                            f"strategy-engine-param-{row.key}")
+
         with ui.element("div").classes("dmr-strategy-models").mark("strategy-models"):
             cards = {key: _ModelCard(key) for key in S.MODEL_KEYS}
 
@@ -271,7 +282,39 @@ def build(shell: Shell) -> None:
         list_reason.set_visibility(bool(overview.reason))
         t_list.set_value(overview.members, sub=sub, tone=overview.tone)
 
+    def show_engine_state() -> None:
+        """引擎模式：当前策略主卡与三张模型卡的介绍换成 bit/ 的模型；「当前参数」按引擎实际拿到的设置重写。
+        引擎模式的状态条没有运行方式、抑制原因几项，主卡用 ``EV.engine_current_strategy`` 对同一份 /state 算。"""
+        state = controller.state if controller.loaded("state") else None
+        view = EV.engine_current_strategy(state, controller.link.status, now_ms=console.clock.now_ms(),
+                                          fetched_ms=controller.fetched_ms.get("state"), tz=tz, env_hint=controller.env_hint)
+        current_name.set_text(view.title)
+        current_desc.set_text(view.description)
+        current_desc.set_visibility(bool(view.description))
+        if view.key in S.MODEL_KEYS:
+            _, text, tone = S.model_status(view.key, view.key)
+            current_badge.set_text(text)
+            current_badge.set_tone(tone, icon=S.STATUS_ICONS["active"])
+        else:
+            current_badge.set_text(DASH)
+            current_badge.set_tone("unknown", icon="")
+        f_gate.show(view.gate, tone=view.gate_tone, sub=view.gate_sub)
+        f_run.show(view.run_mode, tone=view.run_mode_tone)
+        f_sup.show(view.suppressions, tone=view.suppressions_tone, sub=view.suppression_names)
+        f_lock.show(view.op_locks, tone=view.op_locks_tone)
+        f_version.show(view.version)
+        for card in EV.engine_model_cards(S.model_cards(state, None, None)):
+            cards[card.key].show(card)
+        for row in EV.engine_strategy_params(state):
+            label = engine_params.get(row.key)
+            if label is not None:
+                label.set_text(row.text)
+        show_list(state)
+
     def show_state() -> None:
+        if EV.is_engine(controller.state, controller.env_hint):
+            show_engine_state()
+            return
         state = controller.state if controller.loaded("state") else None
         view = S.current_strategy(state, controller.status_bar())
         current_name.set_text(view.title)

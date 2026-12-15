@@ -69,6 +69,7 @@ class Environment(StrEnum):
     TESTNET = "testnet"  # Binance Demo Trading
     MAINNET_SHADOW = "mainnet_shadow"  # 主网只读影子
     MAINNET_LIVE = "mainnet_live"  # 主网实盘
+    ENGINE = "engine"  # 引擎模式：交易由 bit/ 多币种引擎做，内核只做记录、设置和展示
 
 
 class Model(StrEnum):
@@ -329,6 +330,9 @@ class AlertLevel(StrEnum):
 
 # ------------------------------------------------------------------ 交易所数据
 
+# 第二阶段 K-7（WP-14）：永续合约 deliveryDate 的缺省值（2100-12-25 08:00 UTC）；不等于它就是已排定下架/交割
+PERPETUAL_DEFAULT_DELIVERY_MS = 4133404800000
+
 
 @dataclass(frozen=True)
 class Instrument:
@@ -344,10 +348,17 @@ class Instrument:
     market_step_size: Decimal | None = None
     market_max_qty: Decimal | None = None
     onboard_ms: int | None = None
+    delivery_ms: int | None = None          # 第二阶段 K-7：交易所的 deliveryDate；取不到（替身）是 None
 
     @property
     def tradable(self) -> bool:
         return self.status == "TRADING" and self.contract_type == "PERPETUAL" and self.quote == "USDT"
+
+    @property
+    def delivery_scheduled(self) -> bool:
+        """永续合约已排定下架/交割：``deliveryDate`` 有值且不是缺省的 4133404800000。``tradable`` 不看它（替身模式在用）。"""
+        return (self.contract_type == "PERPETUAL" and self.delivery_ms is not None
+                and self.delivery_ms != PERPETUAL_DEFAULT_DELIVERY_MS)
 
 
 @dataclass(frozen=True)

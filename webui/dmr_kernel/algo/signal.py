@@ -3,18 +3,18 @@
 来源（只读引用 DMR 源码 bit/strategy/bit_short_term/strategy_engine.py；sha256 是该行段原文 UTF-8 的哈希，
 与 tests/parity/source_hashes.json 一致）：
 
-- bit/strategy/bit_short_term/strategy_engine.py:282-293  detect_signal 里的过零语句段（誊写为 crossing）
+- bit/strategy/bit_short_term/strategy_engine.py:308-319  detect_signal 里的过零语句段（誊写为 crossing）
   sha256 cb7e43a23d36ceeef2b9d5add479f614386072c4586cebbf5815e22bcbeb270b
-- bit/strategy/bit_short_term/strategy_engine.py:129-146  get_long_term_trend 里的语句段（誊写为 long_trend）
+- bit/strategy/bit_short_term/strategy_engine.py:152-169  get_long_term_trend 里的语句段（誊写为 long_trend）
   sha256 0317e3c0b306fb567c3825ab36dfbf01953a4c12177ea79dab8cd18bf3e1ce82
-- bit/strategy/bit_short_term/strategy_engine.py:326-377  ShortTermDMRStrategy._coordinate_dual_timeframe_signal
+- bit/strategy/bit_short_term/strategy_engine.py:357-408  ShortTermDMRStrategy._coordinate_dual_timeframe_signal
   （誊写为 coordinate）
   sha256 afaf0a59eabb9c117360f816e74bb23d47eb48f012ebcb763b6eb026e34f72e3
-- bit/strategy/bit_short_term/strategy_engine.py:266-269  detect_signal 取当前值与落盘前值（5.4 第 1、2 项的对照，不誊写）
+- bit/strategy/bit_short_term/strategy_engine.py:292-295  detect_signal 取当前值与落盘前值（5.4 第 1、2 项的对照，不誊写）
   sha256 dbf0f5bf49c428627e9e1480185ce6851fdaa118d2b8bc54427ee069a2801b56
-- bit/strategy/bit_short_term/strategy_engine.py:296-302  协调结果为空时改用纠错信号（5.4 第 4 项的对照，不誊写）
+- bit/strategy/bit_short_term/strategy_engine.py:322-328  协调结果为空时改用纠错信号（5.4 第 4 项的对照，不誊写）
   sha256 ae4af5ddf69f8606639d1937814a34ef4f5ff14cbb5ec5072d993556f32a0d8f
-- bit/strategy/bit_short_term/strategy_engine.py:379-415  ShortTermDMRStrategy._detect_position_correction_signal
+- bit/strategy/bit_short_term/strategy_engine.py:410-446  ShortTermDMRStrategy._detect_position_correction_signal
   （持仓纠错信号；5.4 第 4 项的对照，不誊写）
   sha256 f05b9f83251d4a3b4504f9d4f02b42a841688764059e19544a6caeb3704f5557
 

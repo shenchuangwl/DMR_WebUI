@@ -84,3 +84,7 @@ def register_pages(console: ConsoleUi) -> None:
     stats.register(console)
     kline.register(console)
     devpage.register(console)
+    from dmr_console.pages import orders, tasks  # P4 新增：引擎模式的订单成交页、多币种任务页（缺省模式下只显示一句说明）
+
+    orders.register(console)
+    tasks.register(console)

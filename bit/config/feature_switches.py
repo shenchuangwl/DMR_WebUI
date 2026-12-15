@@ -330,12 +330,14 @@ def load_config():
         return False
 
 
-def load_model_preset(model: RunningModel):
+def load_model_preset(model: RunningModel, persist: bool = True):
     """
     加载预设的运行模型配置
     
     Args:
         model: 运行模型枚举
+        persist: 是否写入状态文件（默认 True，与原行为一致）；
+                 False 时只改内存，不调用 save_config（多币种引擎演练模式用）
     """
     logger.info(f"🔄 正在切换到运行模型: {model.value}")
     
@@ -371,7 +373,8 @@ def load_model_preset(model: RunningModel):
     
     # 保存配置到文件。保存失败必须让调用方知道，否则 CLI 会谎报“已切换”，
     # 而下一个进程仍会读到磁盘上的旧模式。
-    if not save_config():
+    # persist=False：跳过保存，状态文件不变。
+    if persist and not save_config():
         raise RuntimeError(
             '运行模式已在内存中切换，但写入 %s 失败；重启后仍会使用旧模式。'
             % MODEL_STATE_FILE)

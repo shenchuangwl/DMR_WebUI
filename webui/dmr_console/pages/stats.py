@@ -16,6 +16,7 @@ from nicegui import ui
 from nicegui.elements.mixins.text_element import TextElement
 
 from dmr_console import analytics as A
+from dmr_console import engineviews as EV
 from dmr_console import tradeviews as T
 from dmr_console.app import TITLE, ConsoleUi
 from dmr_console.components import kit
@@ -53,6 +54,13 @@ NO_TRADES = N_("所选区间内没有已平仓的交易")
 NO_TRADES_HINT = N_("换一个统计区间再查询；交易平仓后会出现在这里。")
 NO_DATA_YET = N_("暂时取不到逐笔数据")
 NO_DATA_HINT = N_("内核给的原因见上方的错误行；恢复后会自动重画。")
+# 第二阶段（C-6，§10 R-20 ②）：引擎模式另加「引擎分组」面板（下拉只请求选中的那一种）与「资金与执行」面板（engine_extra 有时才显示）
+ENGINE_GROUP_TITLE = N_("引擎分组")
+ENGINE_GROUP_BY = N_("分组方式")
+ENGINE_GROUP_LABELS = {"program": N_("程序"), "timeframe": N_("周期"), "exit_reason": N_("平仓原因"), "day": N_("按日"),
+                       "week": N_("按周"), "month": N_("按月")}
+ENGINE_EQUITY_TITLE = N_("权益曲线（最近 7 天）")
+ENGINE_EQUITY_EMPTY = N_("最近 7 天没有账户快照")
 
 
 def register(console: ConsoleUi) -> None:
@@ -121,6 +129,8 @@ def build(shell: Shell) -> None:
         await controller.refresh(PARTS)
         await controller.refresh_stats()
         await controller.refresh_stats_trades()
+        if EV.is_engine(controller.state, controller.env_hint):
+            await controller.refresh_account_history()  # 第二阶段 C-6：权益曲线
         await shell._tick()  # noqa: SLF001
 
     async def poll() -> None:
@@ -131,6 +141,54 @@ def build(shell: Shell) -> None:
             return
         retry = "stats_trades" in controller.errors or not controller.loaded("stats_trades")
         await controller.refresh_stats_trades_if_due(max_age_s=config.poll_interval_s * 0.8 if retry else ANALYSIS_BACKSTOP_S)
+        if EV.is_engine(controller.state, controller.env_hint):  # 第二阶段 C-6：权益曲线只在统计页在线时拉，兜底节奏同收益分析
+            await controller.refresh_account_history_if_due(max_age_s=ANALYSIS_BACKSTOP_S)
+
+    async def pick_engine_group(group: object) -> None:
+        if group in EV.ENGINE_STATS_GROUPS and group != controller.engine_stats_group:
+            await controller.refresh_stats(engine_group=str(group))  # 只多要选中的那一种（R-20 ②）
+            await shell._tick()  # noqa: SLF001
+
+    def build_engine_panels() -> dict[str, object]:
+        """引擎模式（第二阶段 C-6）的两块：引擎分组（下拉 + 一张分组表）、资金与执行（engine_extra 的数字、执行偏差表、
+        权益曲线）。返回页面更新时要用到的元素。"""
+        parts: dict[str, object] = {}
+        with kit.panel(tr(ENGINE_GROUP_TITLE), flush=True, marker="stats-engine-group") as group_panel:
+            group_panel.root.classes("dmr-stats-group")
+            group_panel.title.classes("dmr-h2")
+            with group_panel.actions:
+                ui.select({key: tr(ENGINE_GROUP_LABELS[key]) for key in EV.ENGINE_STATS_GROUPS}, value=controller.engine_stats_group,
+                          label=tr(ENGINE_GROUP_BY), on_change=lambda e: pick_engine_group(e.value)).props("dense").classes(
+                    "dmr-w-select").mark("stats-engine-group-select")
+            parts["group_slot"] = GridSlot(
+                "stats-grid-engine", "stats-empty-engine",
+                lambda rows: stats_group_grid_options(tr(ENGINE_GROUP_LABELS.get(EV.engine_group_rows(controller.stats)[0] or "",
+                                                                                 ENGINE_GROUP_TITLE)), rows),
+                empty_text=EMPTY_GROUP)
+        with kit.panel(tr(EV.STATS_EXTRA_TITLE), icon="o_account_balance", marker="stats-engine-extra") as extra_panel:
+            extra_panel.root.classes("dmr-stats-details-panel")
+            with ui.element("div").classes("dmr-detail-grid dmr-stats-details"):
+                values = {}
+                for key, label, _text in EV.engine_extra_rows(None):
+                    with ui.column().classes("dmr-detail dmr-stats-detail"):
+                        ui.label(label).classes("dmr-hint dmr-stats-detail__label")
+                        values[key] = ui.label("").classes("dmr-detail-value dmr-num").mark(f"stats-engine-extra-{key}")
+            parts["extra_values"] = values
+            ui.label(tr(EV.STATS_NET_RETURN_NOTE)).classes("dmr-hint").mark("stats-engine-net-return-note")
+            exec_table = ui.table(columns=EV.table_columns(EV.EXECUTION_COLUMNS), rows=[], row_key="key").props(
+                "dense flat bordered wrap-cells separator=cell").classes("w-full dmr-ledger").mark("stats-engine-execution")
+            exec_table.props["no-data-label"] = tr(EMPTY_GROUP)
+            parts["exec_table"] = exec_table
+            exec_note = ui.label(tr(EV.STATS_EXEC_DRY_NOTE)).classes("dmr-hint").mark("stats-engine-exec-dry-note")
+            exec_note.set_visibility(False)
+            parts["exec_note"] = exec_note
+            ui.label(tr(ENGINE_EQUITY_TITLE)).classes("dmr-hint").mark("stats-engine-equity-title")
+            parts["history_error"] = kit.kernel_text(ui.label("").classes("dmr-part-errors dmr-kernel-text").mark(
+                "stats-engine-equity-error"))
+            parts["equity_holder"] = ui.element("div").classes("dmr-stats-chart-slot")
+        extra_panel.root.set_visibility(False)
+        parts["extra_panel"] = extra_panel.root
+        return parts
 
     header = shell.page_header(tr("统计"), tr(SUBTITLE), parts=FRESH_PARTS, icon=NAV_ICONS["stats"])
     header.title.classes("dmr-h2 dmr-page-title").mark("page-header-title", "stats-title")  # 既有标记与类名留在 h1 上
@@ -194,6 +252,8 @@ def build(shell: Shell) -> None:
                                                  lambda rows, header=GROUP_HEADERS[group_by]: stats_group_grid_options(header, rows),
                                                  empty_text=EMPTY_GROUP)
 
+        engine_parts = build_engine_panels() if EV.is_engine(controller.state, controller.env_hint) else None
+
         with kit.panel(tr(MIXED_TITLE), icon="o_merge_type", marker="stats-mixed") as mixed_panel:
             mixed_panel.root.classes("dmr-stats-mixed")
             mixed_panel.title.classes("dmr-h2").mark("stats-mixed-panel-title", "stats-mixed-title")
@@ -203,8 +263,15 @@ def build(shell: Shell) -> None:
         with kit.panel(tr("口径说明"), icon="o_rule", marker="stats-method") as method_panel:
             method_panel.root.classes("dmr-stats-method")
             with ui.element("ul").classes("dmr-method-list"):
-                TextElement(tag="li", text=tr(KERNEL_NOTE)).classes("dmr-hint").mark("stats-kernel-note")
-                for index, note in enumerate(A.method_notes(utc_offset_label(tz, shell.console.clock.now_ms())), start=1):
+                kernel_note = TextElement(tag="li", text=tr(KERNEL_NOTE)).classes("dmr-hint").mark("stats-kernel-note")
+                unrealized_note = None
+                if EV.is_engine(controller.state, controller.env_hint):  # 第二阶段 C-6 第 1 条：真实模式多一条
+                    unrealized_note = TextElement(tag="li", text=tr(EV.STATS_UNREALIZED_NOTE)).classes("dmr-hint").mark(
+                        "stats-engine-unrealized-note")
+                    unrealized_note.set_visibility(False)
+                # 引擎模式（C-V-1）：回撤、连亏写明由内核计算，第 7 条不说「内核没有权益时间序列」；缺省模式文字不变
+                notes = A.method_notes(utc_offset_label(tz, shell.console.clock.now_ms()), engine=engine_parts is not None)
+                for index, note in enumerate(notes, start=1):
                     TextElement(tag="li", text=note).classes("dmr-hint").mark(f"stats-method-note-{index}")
 
     def draw_charts() -> None:
@@ -237,9 +304,14 @@ def build(shell: Shell) -> None:
         overall = data.get("overall") if stats_loaded else None
         analysis = A.analyze(controller.stats_trades if trades_loaded else None, tz=tz)
         texts = A.metric_texts(analysis, overall=overall)
+        engine_keys: frozenset[str] = frozenset()
+        if engine_parts is not None:
+            # 第二阶段 C-6 第 4 条：引擎模式的最大回撤、最长连续亏损直接显示内核 engine_extra 的数值（不再按前 1000 笔重算）
+            texts.update(EV.engine_derived_texts(EV.engine_extra_of(data)))
+            engine_keys = frozenset({"max_drawdown", "streak"})
         for key, tile in tiles.items():
             item = texts[key]
-            waiting = not stats_loaded if key == "avg_net" else not trades_loaded
+            waiting = not stats_loaded if key == "avg_net" or key in engine_keys else not trades_loaded
             tile.set_value(item["value"], sub=tr("加载中…") if waiting else item["sub"], value_tone=item["tone"])
         sample_pill.root.set_visibility(A.small_sample(A.kernel_count(overall)))
         cover = A.coverage_text(analysis.cover) if trades_loaded else ""
@@ -247,7 +319,53 @@ def build(shell: Shell) -> None:
             pill.set_text(cover)
             pill.root.set_visibility(bool(cover))
 
+    def draw_equity() -> None:
+        """第二阶段 C-6：权益曲线（GET /engine/account_history）；样式沿用累计净盈亏图。"""
+        holder = engine_parts["equity_holder"]
+        holder.clear()
+        points = A.account_points(controller.account_history)
+        with holder:
+            if not controller.loaded("account_history"):
+                kit.skeleton(block=True, marker="stats-engine-equity-loading")
+            elif not points:
+                kit.empty_state(tr(ENGINE_EQUITY_EMPTY), icon="o_show_chart", compact=True, marker="stats-engine-equity-empty")
+            else:
+                chart = ui.echart(A.account_equity_option(points, tz=tz, updown=shell.updown)).classes(
+                    "dmr-stats-chart dmr-stats-chart--equity").mark("stats-engine-equity")
+                chart.props["role"] = "img"
+                chart.props["aria-label"] = A.account_equity_aria(points)
+
+    def update_engine() -> None:
+        """第二阶段 C-6：口径说明第一条按模式换文字；引擎分组表；资金与执行面板（engine_extra 有时才显示）；权益曲线。"""
+        data = controller.stats if isinstance(controller.stats, dict) else {}
+        note = EV.stats_kernel_note(controller.state, data if controller.loaded("stats") else None)
+        kernel_note.set_text(note if note is not None else tr(KERNEL_NOTE))
+        if unrealized_note is not None:
+            unrealized_note.set_visibility(EV.engine_mode(controller.state) == "live")
+        history_error = engine_parts["history_error"]
+        history_error.set_text(tr("权益曲线：{error}").format(error=controller.errors["account_history"])
+                               if "account_history" in controller.errors else "")
+        stats_key = (controller.versions["stats"], controller.loaded("stats"), EV.engine_mode(controller.state))
+        if rendered.get("engine_stats") != stats_key:
+            rendered["engine_stats"] = stats_key
+            _by, rows = EV.engine_group_rows(data)
+            engine_parts["group_slot"].show(rows, loaded=controller.loaded("stats"))
+            extra = EV.engine_extra_of(data)
+            engine_parts["extra_panel"].set_visibility(extra is not None)
+            for key, _label, text in EV.engine_extra_rows(extra):
+                engine_parts["extra_values"][key].set_text(text)
+            table = engine_parts["exec_table"]
+            table.rows = EV.keyed(EV.execution_rows(extra))
+            table.update()
+            engine_parts["exec_note"].set_visibility(EV.engine_mode(controller.state) == "dry")
+        history_key = (controller.versions["account_history"], controller.loaded("account_history"))
+        if rendered.get("engine_history") != history_key:
+            rendered["engine_history"] = history_key
+            draw_equity()
+
     def update() -> None:
+        if engine_parts is not None:
+            update_engine()
         error.set_text(tr("统计：{error}").format(error=controller.errors["stats"]) if "stats" in controller.errors else "")
         analysis_error.set_text(tr("收益分析：{error}").format(error=controller.errors["stats_trades"])
                                 if "stats_trades" in controller.errors else "")
@@ -282,3 +400,6 @@ def build(shell: Shell) -> None:
     draw_charts()
     ui.timer(0.01, lambda: controller.refresh_stats({}), once=True)
     ui.timer(0.01, lambda: controller.refresh_stats_trades({}), once=True)  # 进页面从「全部时间」开始，与统计一致
+    if engine_parts is not None:  # 第二阶段 C-6：权益曲线随主题重建；进页面拉一次
+        shell.on_theme_change(draw_equity)
+        ui.timer(0.02, controller.refresh_account_history, once=True)

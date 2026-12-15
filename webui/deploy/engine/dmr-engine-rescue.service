@@ -1,0 +1,13 @@
+[Unit]
+Description=DMR 多币种引擎·应急平仓通道（只平仓；引擎没在运行时按需启动，不设开机自启）
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO_ROOT@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@REPO_ROOT@/venv/bin/python @REPO_ROOT@/bit/bit_multi_rescue.py
+Restart=no
+SuccessExitStatus=130
+TimeoutStopSec=150
+RuntimeMaxSec=1500

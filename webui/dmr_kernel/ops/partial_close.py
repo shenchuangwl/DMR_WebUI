@@ -15,6 +15,14 @@
   超时只报「未知」，部分平仓永不自动重发（回查期间由协调者负责）。
 - 同一持仓的确认串行（每个持仓一把锁）：两个会话同时点 50%，先到的生效，后到的因持仓已变而 409。
 - 中断点 4（``partial_close_sent``）：协调者在订单发出后抛 CrashSignal，这里不吞（操作留在进行中，由重启恢复记为中断）。
+
+引擎模式（``deps.engine`` 不是 None）下 ``preview``、``confirm`` 转到 ``_preview_engine``、``_confirm_engine``：
+- 预览：持仓、数量、标记价都取自引擎账本（标记价每轮更新一次；读不到账本 503）。平仓数量在步长已知时按步长向下取整。
+  返回的九个键不变；标记价或合约规则缺一个就跳过最小名义金额的两项检查并在 ``warnings`` 里说明，
+  ``remaining_notional``、``min_notional``、``mark_price`` 取不到时是 None。实际平仓数量由引擎按交易所精度取整，以回执为准。
+- 确认：复核（这个持仓上没有指令在等回执；引擎记录的数量和预览相差不超过一个步长；``0 < close_qty < 数量``）通过后，
+  写一条 ``partial_close`` 指令，``fraction = close_qty / 引擎记录的数量``。等回执、答复、互斥都和引擎模式的「平掉此仓」相同
+  （两者共用 ``deps.engine_tasks`` 里按持仓取的同一把锁，不用本类自己的 ``_locks``）。
 """
 from __future__ import annotations
 
@@ -42,6 +50,9 @@ from dmr_kernel.ops.common import (
     OpsDeps,
     admit,
     close_outcome,
+    engine_close_result,
+    engine_position,
+    engine_response,
     fail_op,
     filled_close_qty,
     finish_op,
@@ -53,6 +64,7 @@ from dmr_kernel.ops.common import (
     require_allowed,
     require_seat,
     response_of,
+    run_engine_command,
     run_intent,
     run_protected,
     stale_version,
@@ -139,6 +151,8 @@ class PartialClose:
     # ================================================================ 预览
 
     async def preview(self, caller: Caller, *, position_id: int, ratio: Any = None, qty: Any = None) -> dict[str, Any]:
+        if self._deps.engine is not None:  # 引擎模式
+            return await self._preview_engine(caller, position_id, ratio, qty)
         deps = self._deps
         if (ratio is None) == (qty is None):
             raise invalid("ratio 与 qty 必须给且只给一个")
@@ -179,6 +193,9 @@ class PartialClose:
         close_qty = _decimal("close_qty", close_qty)
         if preview_qty <= 0 or close_qty <= 0:
             raise invalid("preview_qty 与 close_qty 必须大于 0")
+        if self._deps.engine is not None:  # 引擎模式
+            return await run_protected(
+                self._confirm_engine(caller, op_id, position_id, position_version, preview_qty, close_qty))
         return await run_protected(self._confirm(caller, op_id, position_id, position_version, preview_qty, close_qty))
 
     async def _confirm(self, caller: Caller, op_id: str, position_id: int, position_version: int,
@@ -228,3 +245,128 @@ class PartialClose:
                                 f"请重新预览")
         mark = await self._mark(position.symbol)
         self._check_sizes(inst, live, close_qty, mark)
+
+    # ================================================================ 引擎模式
+
+    async def _preview_engine(self, caller: Caller, position_id: int, ratio: Any, qty: Any) -> dict[str, Any]:
+        """引擎模式的预览：只读。持仓、数量、标记价取自引擎账本；实际平仓数量由引擎按交易所精度取整。"""
+        deps = self._deps
+        if (ratio is None) == (qty is None):
+            raise invalid("ratio 与 qty 必须给且只给一个")
+        if ratio is not None:
+            ratio = _decimal("ratio", ratio)
+            if not 0 < ratio <= 1:
+                raise invalid("ratio 必须大于 0 且不超过 1")
+        else:
+            qty = _decimal("qty", qty)
+            if qty <= 0:
+                raise invalid("qty 必须大于 0")
+        require_allowed(deps.modelstate.current(), "partial_close")
+        require_seat(caller)
+        position = await engine_position(deps, position_id)
+        if position is None:
+            raise not_found(f"没有这个持仓（编号 {position_id}，或已平仓）")
+        live = position.qty  # 引擎记录的数量（账本里是空时为 0）
+        inst = deps.rules.get(position.symbol)
+        step = (inst.market_step_size or inst.step_size) if inst is not None else None
+        if qty is not None and qty >= live:
+            close = live  # 超过持仓按持仓算：等于全平
+        else:
+            close = live * ratio if ratio is not None else qty
+            if step:
+                close = (close // step) * step
+        mark, engine_mode = await self._engine_mark(position)
+        warnings = ["实际平仓数量由引擎按交易所精度取整，以回执为准"]
+        if engine_mode == "dry":
+            warnings.append("演练模式：不发真实订单")
+        if inst is not None and mark is not None:
+            remaining = self._check_sizes(inst, live, close, mark)
+        else:
+            if close <= 0:
+                raise not_allowed(f"平仓数量按步长取整后为 0，{HINT}")
+            if close >= live:
+                raise not_allowed(f"平仓数量不小于持仓（等于全平），{HINT}")
+            remaining = live - close
+            missing = "、".join(name for name, value in (("标记价", mark), ("合约规则", inst)) if value is None)
+            warnings.append(f"没有{missing}：没有检查剩余和平仓单的名义金额是否低于最小名义金额")
+        return jsonable_result({
+            "position_id": position.id, "position_version": position.version, "live_qty": live, "close_qty": close,
+            "remaining_qty": remaining, "remaining_notional": remaining * mark if mark is not None else None,
+            "min_notional": inst.min_notional if inst is not None else None, "mark_price": mark,
+            "warnings": warnings})
+
+    async def _engine_mark(self, position: PositionRecord) -> tuple[Decimal | None, str | None]:
+        """（引擎账本里这笔持仓的标记价, 引擎的模式）。标记价每轮更新一次；没有、不是正数、读不到都是 None。"""
+        engine = self._deps.engine
+        mark: Decimal | None = None
+        mode: str | None = None
+        try:
+            for record, row in await engine.positions():
+                if record.id != position.id:
+                    continue
+                raw = row.get("mark_price")
+                if raw is not None and not isinstance(raw, bool):
+                    value = Decimal(str(raw))
+                    mark = value if value.is_finite() and value > 0 else None
+                break
+            snap = await engine.snapshot()
+            if snap.available:
+                mode = snap.state.get("mode")
+        except Exception:
+            log.exception("部分平仓预览：读引擎账本里的标记价出错，按没有标记价处理")
+            return None, mode
+        return mark, mode
+
+    async def _confirm_engine(self, caller: Caller, op_id: str, position_id: int, position_version: int,
+                              preview_qty: Decimal, close_qty: Decimal) -> dict[str, Any]:
+        """引擎模式的确认：结构和引擎模式的「平掉此仓」相同，指令是 ``partial_close``，带平仓比例。"""
+        deps = self._deps
+        tasks = deps.engine_tasks
+        key = f"position:{position_id}"
+        fraction = 0.0
+
+        async def recheck(state: ModelStateSnapshot, position: PositionRecord | None) -> None:
+            nonlocal fraction
+            assert position is not None
+            holder = tasks.holder(key)
+            if holder is not None:
+                raise not_allowed(f"这个持仓有一条平仓指令正在等引擎回执（操作 {holder}），等它结束后再试")
+            live = position.qty
+            inst = deps.rules.get(position.symbol)
+            step = (inst.market_step_size or inst.step_size) if inst is not None else None
+            if (abs(live - preview_qty) > step) if step else (live != preview_qty):
+                raise stale_version(f"即时持仓（{format(live, 'f')}）与预览时（{format(preview_qty, 'f')}）相差超过一个步长，"
+                                    f"请重新预览")
+            if close_qty >= live:
+                raise not_allowed(f"平仓数量不小于持仓（等于全平），{HINT}")
+            fraction = float(close_qty / live)
+            if not 0 < fraction < 1:
+                raise invalid("平仓数量占持仓的比例必须大于 0 且小于 1")
+
+        # 和「平掉此仓」同一把按持仓取的锁：同一个持仓上平仓和部分平仓互斥
+        async with tasks.guard(key):
+            admission = await admit(
+                deps, caller, op_id=op_id, op_type=OperationType.PARTIAL_CLOSE, allowed_key="partial_close",
+                position_id=position_id, position_version=position_version, scope=key,
+                params={"position_id": position_id, "preview_qty": preview_qty, "close_qty": close_qty},
+                precheck=recheck)
+            if not admission.is_new:
+                return engine_response(admission.record)
+            try:
+                tasks.spawn(op_id, self._engine_partial(caller, op_id, admission.position, fraction), key=key)
+            except Exception as exc:
+                await fail_op(deps, op_id, exc)
+                raise
+        await tasks.settle(op_id)
+        return engine_response(await deps.operations.get(op_id))
+
+    async def _engine_partial(self, caller: Caller, op_id: str, position: PositionRecord, fraction: float) -> None:
+        """后台任务：写指令、等回执、记结果。只兜 ``Exception``；被取消时什么都不记，操作留在进行中。"""
+        deps = self._deps
+        try:
+            outcome = await run_engine_command(deps, op_id=op_id, kind="partial_close", operator=caller.operator,
+                                               symbol=position.symbol, side=position.side.value.lower(),
+                                               fraction=fraction)
+            await finish_op(deps, op_id, outcome.status, engine_close_result(outcome))
+        except Exception as exc:
+            await fail_op(deps, op_id, exc)

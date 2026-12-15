@@ -10,15 +10,20 @@ from bit.utils.logger import setup_logger
 class ShortTermDataFetcher:
     """短周期策略独立数据采集器"""
     
-    def __init__(self):
-        self.config = SHORT_TERM_CONFIG
+    def __init__(self, config=None, exchange=None, logger_name=None):
+        self.config = config if config is not None else SHORT_TERM_CONFIG
+        self._config_injected = config is not None   # 【多币种改造 BM-01】True 表示由多币种引擎传入了逐币配置
+        # 【多币种改造 BM-01】日志名：显式传入的 logger_name 优先；传入逐币配置时带币种后缀；都不传时与原来完全一致
+        if logger_name is None:
+            logger_name = f"ShortTermDataFetcher[{self.config['symbol']}]" if self._config_injected else 'ShortTermDataFetcher'
         self.logger = setup_logger(
-            name='ShortTermDataFetcher',
+            name=logger_name,
             log_file=self.config['log_config']['log_file']
         )
         
         # 初始化交易所连接
-        self.exchange = ccxt.binance({
+        # 【多币种改造 BM-02】传入 exchange 时复用它，不再自己创建客户端；不传时照原样创建
+        self.exchange = exchange if exchange is not None else ccxt.binance({
             'apiKey': self.config['api_key'],
             'secret': self.config['api_secret'],
             'sandbox': False,
@@ -36,6 +41,9 @@ class ShortTermDataFetcher:
         # 设置数据保存路径
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         self.data_dir = os.path.join(project_root, 'data', 'bit_short_term')
+        # 【多币种改造 BM-01】演练隔离（方案 13.8 节）：配置里有 data_root 时，CSV 写到它下面的同名子目录；没有时与原来一致
+        if self.config.get('data_root'):
+            self.data_dir = os.path.join(self.config.get('data_root'), 'bit_short_term')
         os.makedirs(self.data_dir, exist_ok=True)
         
         base_currency = self.symbol.split('/')[0]
@@ -140,7 +148,12 @@ class ShortTermDataFetcher:
             df[f'dmr_{self.dmr_period}'] = df[f'dmr_{self.dmr_period}'].ffill().fillna(0)
 
             # 计算log_dmr_12列：使用与日志记录相同的计算方法（双时间框架升级版）
-            df = self.calculate_log_dmr_12(df)
+            # 【多币种改造 BM-09】传入逐币配置时跳过从日志回填，log_dmr 列直接等于计算值；未传入时走原路径
+            # （用 getattr 取开关：离线回归夹具用 object.__new__ 绕过构造函数，没有这个属性时按未传入处理）
+            if getattr(self, '_config_injected', False):
+                df[f'log_dmr_{self.dmr_period}'] = df[f'dmr_{self.dmr_period}'].copy()
+            else:
+                df = self.calculate_log_dmr_12(df)
 
             # 获取当前最新的DMR值并输出
             current_dmr = df[f'dmr_{self.dmr_period}'].iloc[-1]

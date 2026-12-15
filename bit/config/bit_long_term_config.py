@@ -205,3 +205,71 @@ if __name__ == "__main__":
     print(f"时间周期组合: {signal_config['timeframe_combination']}")
     print(f"是否匹配序列: {signal_config['is_matched_sequence']}")
     print(f"配置描述: {signal_config['description']}")
+
+
+# === 【多币种改造 BM-03】逐币配置副本 ===
+import copy  # 【多币种改造 BM-03】只给下面的 make_symbol_config 用；写在文件末尾，文件原有内容和行号都不变
+
+
+def make_symbol_config(symbol, amount, timeframe_short, timeframe_long, *,
+                       data_root=None, risk_ledger_name=None, log_file=None):
+    """【多币种改造 BM-03】生成某一个币种的长周期配置副本（供多币种引擎使用）
+
+    深拷贝全局字典 LONG_TERM_CONFIG，只替换下面列出的几项，其余键原样保留。
+    不修改 LONG_TERM_CONFIG，也不修改任何模块级变量；单币种运行不调用本函数。
+
+    Args:
+        symbol: 交易币种，如 'CYS/USDT'
+        amount: 交易金额（USDT）
+        timeframe_short: 短周期，如 '30m'
+        timeframe_long: 长周期，如 '2h'
+        data_root: 状态文件根目录（演练模式用）；不传时副本里没有这个键
+        risk_ledger_name: 风控账本名（演练模式用）；不传时副本里没有这个键
+        log_file: 日志文件路径；不传时用多币种日志文件 bit_multi_long_term.log
+
+    Returns:
+        dict: 该币种独立的长周期配置副本
+    """
+    symbol_config = copy.deepcopy(LONG_TERM_CONFIG)
+
+    symbol_config['symbol'] = symbol
+    symbol_config['position_size'] = amount
+    symbol_config['timeframe'] = timeframe_long
+    symbol_config['risk_config']['max_position_size'] = amount * 5  # 沿用原公式：交易金额 × 5
+
+    # 按这一组周期重新生成 signal_config：结构与上面的 _generate_dynamic_signal_config 一致，
+    # 区别只是纠错参数按传入的（长周期, 短周期）取，而不是按全局周期取；间隔取长周期那一项
+    correction_config = main_config.get_adaptive_correction_config(timeframe_long, timeframe_short)
+    symbol_config['signal_config'] = {
+        'signal_threshold': 1e-6,
+        'confirmation_periods': 1,
+        'signal_timeout': 7200,
+        'position_correction_enabled': True,
+        'correction_threshold': correction_config['correction_threshold'],
+        'correction_min_interval': correction_config['correction_min_interval_long'],
+        'sequence_id': correction_config['sequence_id'],
+        'timeframe_combination': correction_config['timeframe_combination'],
+        'is_matched_sequence': correction_config['is_matched_sequence'],
+        'description': correction_config.get('description', '长周期策略纠错配置')
+    }
+
+    # 日志文件：显式传入的优先；否则传了 data_root 就放在 data_root/logs 下；都没传时用 bit/data/logs 下的多币种日志（绝对路径）
+    if log_file:
+        log_file_path = log_file
+    elif data_root is not None:
+        log_file_path = os.path.join(data_root, 'logs', 'bit_multi_long_term.log')
+    else:
+        bit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        log_file_path = os.path.join(bit_dir, 'data', 'logs', 'bit_multi_long_term.log')
+    log_dir = os.path.dirname(log_file_path)
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+    symbol_config['log_config']['log_file'] = log_file_path
+
+    # 两个可选的新键：只在传入时才写进副本，不传时副本里没有这两个键
+    if data_root is not None:
+        symbol_config['data_root'] = data_root
+    if risk_ledger_name is not None:
+        symbol_config['risk_ledger_name'] = risk_ledger_name
+
+    return symbol_config

@@ -34,6 +34,7 @@ from typing import Any
 from nicegui import ui
 from nicegui.elements.mixins.text_element import TextElement
 
+from dmr_console import engineviews as EV
 from dmr_console import labels as L
 from dmr_console import operations as O
 from dmr_console.actions import OpOutcome
@@ -337,6 +338,114 @@ class OpDialogs:
         text = meanings.get(key) if isinstance(meanings, dict) else None
         return text if isinstance(text, str) else ""
 
+    # ------------------------------------------------------------ 引擎模式（P4，接口约定 §6.6）
+
+    @staticmethod
+    def _show_engine_ending(message: ui.label, warnings_box: ui.element | None, ending: EV.OpEnding) -> None:
+        """引擎模式的结果文字（``engineviews.OpEnding``）：结果行的样式按色调换（复用 ``_tone``），警告逐条列在下面（引擎原文）。"""
+        message.set_text(ending.text)
+        message.classes(remove="dmr-eng-result-warn")
+        if ending.tone == "danger":
+            _tone(message, OpOutcome(False))
+        elif ending.tone == "unknown":
+            _tone(message, OpOutcome(True), "unknown")
+        elif ending.tone == "warn":  # 成功但带警告：警示色（样式在 styles/engine.py），不用「成功」的绿色
+            _tone(message)
+            message.classes(add="dmr-eng-result-warn")
+        elif ending.tone == "ok":
+            _tone(message, OpOutcome(True))
+        else:
+            _tone(message)
+        if warnings_box is not None:
+            warnings_box.clear()
+            with warnings_box:
+                for warning in ending.warnings:
+                    TextElement(tag="li", text=warning)
+            warnings_box.set_visibility(bool(ending.warnings))
+
+    def _engine_rescue_note(self, marker: str) -> None:
+        """X1 §5.2：乙、丙、丁状态下平仓弹窗顶部的提示（警示色）；未启用、甲、甲′ 什么也不建。"""
+        note = EV.rescue_view(self._state()).dialog_note
+        if note:
+            ui.label(note).classes("dmr-eng-note dmr-eng-note--warn").style("white-space: pre-line").mark(marker)
+
+    @staticmethod
+    def _show_engine_rescue_extras(box: ui.element | None, finished: EV.RescueEnding, prefix: str) -> None:
+        """X1 §5.2：走通道的终态下面另加的几段——止损单没换上时的建议（危险色）、平完之后还有几笔持仓没有引擎管理（警示色）、
+        演练模式。都没有就隐藏。"""
+        if box is None:
+            return
+        box.clear()
+        with box:
+            if finished.stop_advice:
+                ui.label(finished.stop_advice).classes("dmr-eng-live-warning").mark(f"{prefix}-rescue-advice")
+            if finished.after_close:
+                ui.label(finished.after_close).classes("dmr-eng-note dmr-eng-note--warn").mark(f"{prefix}-rescue-after")
+            if finished.dry_note:
+                ui.label(finished.dry_note).classes("dmr-eng-note").mark(f"{prefix}-rescue-dry")
+        box.set_visibility(bool(finished.stop_advice or finished.after_close or finished.dry_note))
+
+    def _engine_close_flow(self, dlg: _Dialog, op: str, outcome: OpOutcome, message: ui.label,
+                           warnings_box: ui.element | None, *, position_id: Any = None,
+                           rescue_box: ui.element | None = None) -> None:
+        """引擎模式下「部分平仓」「平掉此仓」收到答复之后（§6.6）：内核答「进行中」时显示「指令已交给引擎，进行中……」，按界面
+        刷新间隔轮询操作结果，直到不在进行中，最长 ``ENGINE_POLL_LIMIT_S`` 秒；弹窗关了就停（结果之后在操作日志里看）。
+        持仓编号变了（内核答 404）时提示「持仓已变化，已刷新」并重拉。
+
+        X1 §5.2：开了通道开关时，有 stage 时（任何状态）「进行中」的文字随 ``rescue.stage``，乙、丙状态下轮询最长 ``RESCUE_POLL_LIMIT_S`` 秒；终态文字
+        由 ``EV.rescue_close_result`` 给（未启用时和 ``close_result`` 逐字相同），走通道时结果行下面另加几段（``rescue_box``）。"""
+        if not outcome.ok:
+            _tone(message, outcome)
+            if outcome.code == "not_found":
+                message.set_text(tr(EV.POSITION_CHANGED))
+                asyncio.ensure_future(self.controller.refresh(("state", "positions", "external")))
+            else:
+                message.set_text(outcome.text)
+            return
+        prefix = "partial" if op == "partial_close" else "closeone"
+        start_view = EV.rescue_view(self._state())
+
+        def ending_of(status: str, result: Any) -> EV.RescueEnding:
+            return EV.rescue_close_result(op, status, result, self._state(), positions=self.controller.positions,
+                                          position_id=position_id)
+
+        finished = ending_of(outcome.status, outcome.result)
+        ending = finished.ending
+        if not ending.done and start_view.progress_text is not None:
+            ending = EV.OpEnding(start_view.progress_text, ending.tone, ending.warnings, done=False)
+        self._show_engine_ending(message, warnings_box, ending)
+        self._show_engine_rescue_extras(rescue_box, finished, prefix)
+        if ending.done or not outcome.op_id:
+            return
+        clock = self.shell.console.clock
+        started = clock.now_ms()
+        view: dict[str, Any] = {"timer": None, "running": True}
+
+        async def poll() -> None:
+            if not view["running"]:
+                return
+            polled = await self.actions.operation(outcome.op_id)
+            if not view["running"]:
+                return
+            current = EV.rescue_view(self._state())
+            limit_s = max(start_view.poll_limit_s, current.poll_limit_s)  # 乙、丙 300 秒，其余照 P4 的 90 秒
+            if polled.ok and polled.status not in EV.ENGINE_RUNNING_STATUSES:
+                # 轮询拿到的是整条操作记录；结果字段在里层的 result 里（确认答复里已经是里层，C1 评审 C1-R6）
+                inner = polled.result.get("result") if isinstance(polled.result.get("result"), dict) else polled.result
+                finish_on_close(view)
+                done = ending_of(polled.status, inner)
+                self._show_engine_ending(message, warnings_box, done.ending)
+                self._show_engine_rescue_extras(rescue_box, done, prefix)
+            elif clock.now_ms() - started >= limit_s * 1000:
+                finish_on_close(view)
+                self._show_engine_ending(message, warnings_box,  # X1 §11 V7 (1)：走通道时「仍在进行，请到操作日志查看结果」
+                                         EV.rescue_still_running(start_view.via_rescue or current.via_rescue))
+            elif start_view.enabled or current.enabled:  # 还在进行：文字随 rescue.stage（引擎又回来了就是 P4 那一句）
+                message.set_text(current.progress_text if current.progress_text is not None else tr(EV.OP_RUNNING_TEXT))
+
+        view["timer"] = ui.timer(self.shell.console.config.tick_s, poll)
+        dlg._on_close = lambda: finish_on_close(view)  # noqa: SLF001 - 弹窗关了就停止轮询
+
     def _dialog(self, name: str, title: str, key: str | None = None, hint: str | None = None, **kwargs: Any) -> _Dialog:
         """建一个弹窗；``key`` 给出时副标题是内核的按钮含义（原文），内核没给就用 ``hint``（控制台文字，按当前语言）。"""
         meaning = self._meaning(key) if key else ""
@@ -348,10 +457,15 @@ class OpDialogs:
     def open_start(self) -> None:
         version = self._model_version()
         dlg = self._dialog("start", tr(L.OPERATION_LABELS["start"]), "start", START_HINT)
+        engine_view = EV.start_view(self._state()) if EV.is_engine(self.controller.state, self.controller.env_hint) else None
         with dlg.body:
+            if engine_view is not None:  # 第二阶段 C-3（WP-18 第 3 条）：正文最上面是引擎模式徽标；真实模式列出参数摘要与警示
+                self._engine_start_head(engine_view)
             ui.label(tr("启动前内核会逐项自检，全部通过才开闸。")).classes("dmr-hint")
             password = ui.input(tr("口令（实盘启动需要）"), password=True).props("autocomplete=off").classes("dmr-dlg-field").mark(
                 "start-password")
+            if engine_view is not None and engine_view.dry:
+                ui.label(tr(EV.START_DRY_NOTE)).classes("dmr-hint").mark("start-dry-note")
             checks = kit.kernel_text(ui.label("").classes("dmr-checks dmr-preview dmr-kernel-text").style("white-space: pre-line")
                                      .mark("start-checks"))
             message = self._message("start-message")
@@ -374,9 +488,21 @@ class OpDialogs:
                 message.set_text(outcome.text)
 
         with dlg.foot:
-            with_icon(_level(dlg.button(tr("确认启动"), confirm, "start-confirm"), "primary"), OPERATION_ICONS["start"])
+            # 第二阶段 C-3：引擎是真实模式时「确认启动」改危险级；其余（含缺省模式）照旧是主要级
+            level = "danger" if engine_view is not None and engine_view.live else "primary"
+            with_icon(_level(dlg.button(tr("确认启动"), confirm, "start-confirm"), level), OPERATION_ICONS["start"])
             dlg.close_button()
         dlg.open()
+
+    @staticmethod
+    def _engine_start_head(view: EV.StartView) -> None:
+        """启动框最上面（第二阶段 C-3，只在引擎模式）：模式徽标（演练 / 真实 / 未知）；真实模式另列参数摘要，
+        ``bridge.effective.live_confirm`` 不是真时警示「真实模式确认现在是「否」……」。"""
+        kit.badge(view.mode_text, tone=view.mode_tone, marker="start-engine-mode")
+        if view.live:
+            ui.label(view.summary).classes("dmr-hint").mark("start-live-summary")
+            if view.unconfirmed:
+                ui.label(tr(EV.START_LIVE_UNCONFIRMED)).classes("dmr-eng-live-warning").mark("start-live-unconfirmed")
 
     # ------------------------------------------------------------ 停止
 
@@ -446,6 +572,8 @@ class OpDialogs:
                       subtitle=tr("选择比例，先预览实际平仓数量，再确认。"))
         preview: dict[str, Any] = {"value": None}
         with dlg.body:
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # X1 §5.2：乙、丙、丁时弹窗顶部的提示
+                self._engine_rescue_note("partial-rescue-note")
 
             async def run_preview(**kwargs: Any) -> None:
                 self.actions.ids.settle(slot)  # 换了参数：之前未决的操作号不能再复用
@@ -459,6 +587,10 @@ class OpDialogs:
                     summary.set_text("")
                     _tone(message, outcome)
                     message.set_text(outcome.text)
+                    if EV.is_engine(self.controller.state, self.controller.env_hint) and outcome.code == "not_found":
+                        # 引擎模式：持仓编号会变（P3 约定 §6.6 第 10 条），答 404 时提示并重拉
+                        message.set_text(tr(EV.POSITION_CHANGED))
+                        asyncio.ensure_future(self.controller.refresh(("state", "positions", "external")))
                     return
                 preview["value"] = outcome.result
                 r = outcome.result
@@ -493,6 +625,13 @@ class OpDialogs:
             summary = kit.kernel_text(ui.label("").classes("dmr-preview dmr-kernel-text").style("white-space: pre-line")
                                       .mark("partial-preview"))
             message = self._message("partial-message")
+            warnings_box: ui.element | None = None
+            rescue_box: ui.element | None = None
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式：成功终态的警告逐条列在结果行下面
+                warnings_box = ui.element("ul").classes("dmr-eng-warnings").mark("partial-warnings")
+                warnings_box.set_visibility(False)
+                rescue_box = ui.element("div").mark("partial-rescue")  # X1 §5.2：走通道的终态下面另加的几段
+                rescue_box.set_visibility(False)
 
         async def confirm() -> None:
             current = preview["value"]
@@ -501,6 +640,12 @@ class OpDialogs:
                 message.set_text(tr("请先预览"))
                 return
             outcome = await self.actions.call(slot, "/ops/partial_close/confirm", lambda op: O.partial_confirm_payload(op, current))
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式：认「进行中」，按结果表写终态（§6.6）
+                if outcome.ok or outcome.code in ("stale_version", "not_allowed", "not_found"):
+                    preview["value"] = None  # 已提交或作废：必须重新预览
+                self._engine_close_flow(dlg, "partial_close", outcome, message, warnings_box, position_id=pid,
+                                        rescue_box=rescue_box)
+                return
             _tone(message, outcome, outcome.result.get("outcome"))
             if outcome.ok:
                 preview["value"] = None
@@ -525,10 +670,23 @@ class OpDialogs:
         dlg = _Dialog(self, "close-one", tr("平掉此仓 · {position}").format(position=self._position_line(pos)),
                       subtitle=tr("按市价平掉这个持仓的全部数量；只需确认一次，不需要口令。"))
         with dlg.body:
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # X1 §5.2：乙、丙、丁时弹窗顶部的提示
+                self._engine_rescue_note("closeone-rescue-note")
             message = self._message("closeone-message")
+            warnings_box: ui.element | None = None
+            rescue_box: ui.element | None = None
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式：成功终态的警告逐条列在结果行下面
+                warnings_box = ui.element("ul").classes("dmr-eng-warnings").mark("closeone-warnings")
+                warnings_box.set_visibility(False)
+                rescue_box = ui.element("div").mark("closeone-rescue")  # X1 §5.2：走通道的终态下面另加的几段
+                rescue_box.set_visibility(False)
 
         async def confirm() -> None:
             outcome = await self.actions.call(f"close_one:{pid}", "/ops/close_one", lambda op: O.close_one_payload(op, pid, version))
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式：认「进行中」，按结果表写终态（§6.6）
+                self._engine_close_flow(dlg, "close_one", outcome, message, warnings_box, position_id=pid,
+                                        rescue_box=rescue_box)
+                return
             _tone(message, outcome, outcome.result.get("outcome"))
             if outcome.ok:
                 message.set_text(tr("已提交平仓：{result}").format(result=outcome.result.get("outcome") or outcome.result.get("state") or ""))
@@ -610,6 +768,8 @@ class OpDialogs:
         dlg = self._dialog("close-all", tr(L.OPERATION_LABELS["close_all"]), "close_all", CLOSE_ALL_HINT)
         view: dict[str, Any] = {"preview": None, "scope": None, "op_id": None, "running": False, "timer": None}
         with dlg.body:
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # X1 §5.2：乙、丙、丁时弹窗顶部的提示
+                self._engine_rescue_note("ca-rescue-note")
             ui.label(tr("先选范围并预览，再输入口令确认。外部持仓与待确认持仓永不包含。")).classes("dmr-hint")
             scope_buttons: dict[str, ui.button] = {}
             with ui.row().classes("dmr-dlg-choices"):
@@ -631,6 +791,10 @@ class OpDialogs:
             table.row_key = "symbol"
             table.set_visibility(False)  # 逐仓结果表：确认之后才出现
             message = self._message("ca-message")
+            ca_warnings: ui.element | None = None
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式：成功但带警告时逐条列出
+                ca_warnings = ui.element("ul").classes("dmr-eng-warnings").mark("ca-warnings")
+                ca_warnings.set_visibility(False)
 
         async def preview(scope: str) -> None:
             view["seq"] = seq = view.get("seq", 0) + 1
@@ -660,7 +824,10 @@ class OpDialogs:
             message.set_text("")
 
         def show_rows(items: Any) -> None:
-            rows = O.per_position_rows(items)
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式：说明里加剩余数量、没有引擎记录的仓
+                rows = EV.close_all_rows(items)
+            else:
+                rows = O.per_position_rows(items)
             for i, row in enumerate(rows):
                 row["key"] = f"{row['symbol']}-{row['side']}-{i}"
             table.rows = rows
@@ -688,6 +855,25 @@ class OpDialogs:
                 finish(tr("结果未知：请到持仓页与操作日志核对"))
             else:
                 finish(trn("完成：{status}，逐仓结果共 {n} 条", done).format(status=outcome.status, n=done))
+            if EV.is_engine(self.controller.state, self.controller.env_hint) and not view["running"]:
+                inner = outcome.result.get("result") if isinstance(outcome.result.get("result"), dict) else outcome.result
+                engine_ending(outcome.status, inner)
+            if EV.is_engine(self.controller.state, self.controller.env_hint) and view["running"]:
+                # X1 §5.2、§11 V4：有 stage 时（任何状态）「进行中」的文字随 rescue.stage；轮询满时限仍在进行就停（结果进操作日志）
+                rescue = EV.rescue_view(self._state())
+                if rescue.progress_text is not None:
+                    progress.set_text(rescue.progress_text)
+                limit_s = view.get("rescue_limit_s")
+                if limit_s is not None and self.shell.console.clock.now_ms() - view["rescue_started_ms"] >= limit_s * 1000:
+                    finish(tr(EV.RESCUE_CLOSE_ALL_STILL_RUNNING))
+
+        def engine_ending(status: str, result: Any) -> None:
+            """引擎模式（§6.6）：终态是成功也要看警告——带警告时用警示色写收尾文字，下面逐条列警告（两种换成中文）。
+            X1 §5.2：开了通道开关时多两种止损单译文；``result.rescue`` 存在时收尾两行前加「（应急平仓通道）」、失败时显示内核原文。"""
+            progress.set_text(EV.rescue_finish_text(progress.text, result))
+            ending = EV.rescue_close_all_ending(status, result, self._state())
+            if ending is not None:
+                self._show_engine_ending(message, ca_warnings, ending)
 
         def finish(text: str) -> None:
             view["running"] = False
@@ -718,9 +904,21 @@ class OpDialogs:
                 view["running"] = True
                 progress.set_text(tr("进行中：已提交，等待逐仓结果"))
                 view["timer"] = ui.timer(self.shell.console.config.tick_s, poll)
+                if EV.is_engine(self.controller.state, self.controller.env_hint):
+                    # X1 §5.2、§11 V4、V17 (3)：有 stage 时（任何状态）文字随 rescue.stage，和平掉此仓一致；
+                    # 乙、丙状态下轮询上限 max(300, 45 + 90 + max(60, 全平时限) + 15) 秒
+                    rescue = EV.rescue_view(self._state())
+                    if rescue.progress_text is not None:
+                        progress.set_text(rescue.progress_text)
+                    if rescue.via_rescue:
+                        view["rescue_started_ms"] = self.shell.console.clock.now_ms()
+                        config_items, _ = await self.actions.fetch_config()
+                        view["rescue_limit_s"] = EV.rescue_close_all_poll_limit_s(config_items)
             else:
                 show_rows(items)
                 finish(tr("完成：{status}").format(status=outcome.status or outcome.result.get("status", "")))
+                if EV.is_engine(self.controller.state, self.controller.env_hint):
+                    engine_ending(outcome.status or str(outcome.result.get("status", "")), outcome.result)
 
         async def abort() -> None:
             if view["op_id"] is None:
@@ -733,7 +931,8 @@ class OpDialogs:
             with_icon(_level(dlg.button(tr("确认全部平仓"), confirm, "ca-confirm",
                                         ready=lambda: view["preview"] is not None and bool(password.value) and not view["running"]),
                              "danger"), DANGER_ICON)
-            _level(dlg.button(tr("中止"), abort, "ca-abort", ready=lambda: bool(view["running"])), "secondary-warn")
+            if not EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式不显示「中止」（内核恒拒绝，P3）
+                _level(dlg.button(tr("中止"), abort, "ca-abort", ready=lambda: bool(view["running"])), "secondary-warn")
             dlg.close_button()
         dlg._on_close = lambda: finish_on_close(view)
         dlg.open()
@@ -757,8 +956,12 @@ class OpDialogs:
             kernel = self._state()
             model = kernel.get("model") if isinstance(kernel, dict) else None
             active = model.get("active") if isinstance(model, dict) else None  # 当前生效模型：与状态条读的是同一字段
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式只列模型一、模型二
+                targets = EV.ENGINE_SWITCH_TARGETS
+            else:
+                targets = O.SWITCH_TARGETS
             with ui.row().classes("dmr-dlg-choices"):
-                for target in O.SWITCH_TARGETS:
+                for target in targets:
                     target_buttons[target] = _level(dlg.button(L.label_of(L.MODEL_LABELS, target), lambda t=target: preview(t),
                                                                f"sw-target-{target}"), "secondary")
                     if target == active:  # 只加外观类：仍可点、不禁用不隐藏，可否切换仍由内核判定（K-11）
@@ -826,6 +1029,10 @@ class OpDialogs:
             dlg.close()
 
         def describe(result: dict) -> str:
+            if EV.is_engine(self.controller.state, self.controller.env_hint):  # 引擎模式：结果未知时不说「已切换」（§6.6）
+                unknown = EV.switch_unknown(result)
+                if unknown is not None:
+                    return unknown.text
             active = result.get("active_model")
             if result.get("status") == "failed":
                 where = tr("（{model}）").format(model=L.label_of(L.MODEL_LABELS, active)) if active else ""
@@ -868,7 +1075,10 @@ class OpDialogs:
             state["password"].set_value("")
             if outcome.result.get("status") == "running":
                 state.update(running=True, op_id=outcome.op_id)
-                state["progress"].set_text(tr("切换进行中：先全部平仓，再停旧模型"))
+                if EV.is_engine(self.controller.state, self.controller.env_hint) and state["mode"] != "close_all_first":
+                    state["progress"].set_text(tr(EV.SWITCH_RUNNING_TEXT))  # 引擎模式、保留规则的切换：等引擎回执
+                else:
+                    state["progress"].set_text(tr("切换进行中：先全部平仓，再停旧模型"))
                 state["timer"] = ui.timer(self.shell.console.config.tick_s, poll)
             else:
                 state["done"] = True

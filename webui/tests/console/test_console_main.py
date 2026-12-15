@@ -140,8 +140,9 @@ def test_main_starts_the_app_with_a_fresh_secret_and_registers_the_pages(isolate
     secret_path = tmp_path / "var" / "console" / "session.secret"
     assert secret_path.read_text(encoding="ascii").strip() == kwargs["storage_secret"] and len(kwargs["storage_secret"]) >= 32
     assert stat.S_IMODE(secret_path.stat().st_mode) == 0o600
-    assert sorted(Client.page_routes.values()) == ["/", "/dev", "/kline", "/login", "/oplog", "/positions", "/risk", "/settings", "/stats",
-                                                   "/strategy", "/trades", "/watchlist"]  # v3 新增 /risk、/strategy（只读）
+    assert sorted(Client.page_routes.values()) == ["/", "/dev", "/kline", "/login", "/oplog", "/orders", "/positions", "/risk",
+                                                   "/settings", "/stats", "/strategy", "/tasks", "/trades",
+                                                   "/watchlist"]  # v3 新增 /risk、/strategy（只读）；P4 新增 /orders、/tasks
     assert app._shutdown_handlers  # 关停时要关掉内核客户端与各会话的控制器
 
 

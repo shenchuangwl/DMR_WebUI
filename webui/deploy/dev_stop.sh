@@ -5,6 +5,9 @@
 # 然后等守护自己退出，全部停掉后清除标记。进程号文件指向的进程命令行对不上（进程号被别的程序复用）时不会去杀它。
 # 没有东西在运行时也成功（幂等）。
 #
+# 引擎模式（DMR_ENV=engine）：只停 Web 控制台 → 交易内核，不碰替身交易所，也不碰多币种引擎（它有自己的服务单元）。
+# 停内核之前先在网页上按「停止」：内核正常关停时不再写一遍已停止的开仓闸，引擎要等设置过期（最长 60 秒）才停止新开仓。
+#
 # 环境变量：DMR_VAR_DIR 以及端口变量与 dev_start.sh 相同；
 #   DMR_DEV_STOP_TIMEOUT_S=15              控制台、替身交易所收到 SIGTERM 后的最长等待，超时 SIGKILL
 #   DMR_DEV_KERNEL_STOP_TIMEOUT_S=30       内核收到 SIGTERM 后的最长等待，超时 SIGKILL
@@ -32,7 +35,9 @@ acquire_ops_lock
 rc=0
 stop_one console "Web 控制台" "$STOP_TIMEOUT_S" || rc=1
 stop_kernel_group || rc=1
-stop_one standin "替身交易所" "$STOP_TIMEOUT_S" || rc=1
+if [ "$DMR_STANDIN_ENABLED" = 1 ]; then
+  stop_one standin "替身交易所" "$STOP_TIMEOUT_S" || rc=1
+fi
 
 if [ "$rc" = 0 ]; then say "已全部停止"; else warn "有进程没有停掉，见上面的提示"; fi
 exit "$rc"

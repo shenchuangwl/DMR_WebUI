@@ -1,0 +1,14 @@
+[Unit]
+Description=DMR 多币种引擎（bit_multi，缺省演练）
+After=dmr-webui.service
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO_ROOT@
+ExecStart=@REPO_ROOT@/bit/start_bit_multi.sh --program short --mode dry
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=default.target

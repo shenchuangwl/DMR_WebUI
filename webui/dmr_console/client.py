@@ -89,7 +89,11 @@ class KernelApi(Protocol):
     async def trades(self, token: str, **query: Any) -> dict: ...
     async def stats(self, token: str, **query: Any) -> dict: ...
     async def candles(self, token: str, **query: Any) -> dict: ...
-    async def post(self, token: str, path: str, body: Any = None) -> dict: ...
+    async def engine_symbols(self, token: str) -> dict: ...
+    async def engine_symbol(self, token: str, symbol: str, *, cycles: int = 20) -> dict: ...
+    async def engine_fills(self, token: str, **query: Any) -> dict: ...
+    async def engine_account_history(self, token: str, **query: Any) -> dict: ...
+    async def post(self, token: str, path: str, body: Any = None, *, timeout_s: float | None = None) -> dict: ...
     async def put_config(self, token: str, key: str, body: Any) -> dict: ...
     async def operation(self, token: str, op_id: str) -> dict: ...
     async def aclose(self) -> None: ...
@@ -114,6 +118,7 @@ class KernelClient:
         if parts.scheme != "http" or not is_loopback_host(parts.hostname or ""):
             raise ValueError(f"内核地址只允许回环上的 http，拒绝 {base_url!r}（令牌不出本机）")
         self._timeout_s = timeout_s
+        self._connect_timeout_s = connect_timeout_s
         self._http = httpx.AsyncClient(
             base_url=base_url.rstrip("/") + "/",
             transport=transport,
@@ -134,12 +139,17 @@ class KernelClient:
     # ------------------------------------------------------------ 底层
 
     async def _call(self, method: str, path: str, *, token: str | None = None, params: dict[str, Any] | None = None,
-                    body: Any = None) -> Any:
+                    body: Any = None, timeout_s: float | None = None) -> Any:
+        """``timeout_s`` 给了就用它做这一次请求的总时限（``asyncio.wait_for`` 与 httpx 的请求级时限两处都用）；
+        不给就是构造时的时限（缺省 ``DEFAULT_TIMEOUT_S``），请求照原样发出。"""
         headers = {"Authorization": f"Bearer {token}"} if token else None
+        per_request: dict[str, Any] = {}
+        if timeout_s is not None:
+            per_request["timeout"] = httpx.Timeout(timeout_s, connect=min(self._connect_timeout_s, timeout_s))
         try:
             response = await asyncio.wait_for(
-                self._http.request(method, path.lstrip("/"), headers=headers, params=params, json=body),
-                timeout=self._timeout_s,
+                self._http.request(method, path.lstrip("/"), headers=headers, params=params, json=body, **per_request),
+                timeout=self._timeout_s if timeout_s is None else timeout_s,
             )
         except (TimeoutError, httpx.HTTPError, OSError) as exc:
             raise _classify(exc) from None
@@ -258,11 +268,34 @@ class KernelClient:
         """``GET /candles``（symbol tf limit）。返回 ``{"candles","dmr","trades","stops"}``。"""
         return self._object(await self._call("GET", "/candles", token=token, params=self._params(query)), "candles")
 
+    # ------------------------------------------------------------ 引擎模式的只读接口（P4，接口约定 §6.5；缺省模式下内核答 404）
+
+    async def engine_symbols(self, token: str) -> dict:
+        """``GET /engine/symbols``：多币种任务页的列表。返回整个对象 ``{"items","cycle","engine"}``。"""
+        return self._object(await self._call("GET", "/engine/symbols", token=token), "engine/symbols")
+
+    async def engine_symbol(self, token: str, symbol: str, *, cycles: int = 20) -> dict:
+        """``GET /engine/symbols/{symbol}?cycles=``：一个币的详情。返回整个对象 ``{"symbol","cycles","orders","gate_events","engine"}``。"""
+        return self._object(await self._call("GET", f"/engine/symbols/{quote(symbol, safe='')}", token=token,
+                                             params={"cycles": cycles}), "engine/symbols")
+
+    async def engine_fills(self, token: str, **query: Any) -> dict:
+        """``GET /engine/fills``（symbol limit）：成交页签。只发设了值的参数。返回整个对象 ``{"items","engine"}``。"""
+        return self._object(await self._call("GET", "/engine/fills", token=token, params=self._params(query)), "engine/fills")
+
+    async def engine_account_history(self, token: str, **query: Any) -> dict:
+        """``GET /engine/account_history``（since_ms until_ms max_points）：统计页的权益曲线（第二阶段 C-6，§10 R-20 ①）。
+        只发设了值的参数。返回整个对象 ``{"items","engine"}``。"""
+        return self._object(await self._call("GET", "/engine/account_history", token=token, params=self._params(query)),
+                            "engine/account_history")
+
     # ------------------------------------------------------------ 操作（改变状态；报文约定见 M2 计划第 2 节）
 
-    async def post(self, token: str, path: str, body: Any = None) -> dict:
-        """操作类与席位接口的 POST。返回内核给的 JSON 对象（成功信封 ``{"op_id","status","result"}`` 或席位报文）。"""
-        return self._object(await self._call("POST", path, token=token, body=body), tr("{path} 响应").format(path=path))
+    async def post(self, token: str, path: str, body: Any = None, *, timeout_s: float | None = None) -> dict:
+        """操作类与席位接口的 POST。返回内核给的 JSON 对象（成功信封 ``{"op_id","status","result"}`` 或席位报文）。
+        ``timeout_s`` 只有引擎模式的 ``/ops/`` 请求传（``engineviews.ENGINE_OPS_TIMEOUT_S``）；不传就是缺省时限。"""
+        return self._object(await self._call("POST", path, token=token, body=body, timeout_s=timeout_s),
+                            tr("{path} 响应").format(path=path))
 
     async def put_config(self, token: str, key: str, body: Any) -> dict:
         """``PUT /config/{key}``，``body`` 是 ``{"op_id","value"}``。返回 ``{key, old, new, applies, affects_existing}``。"""

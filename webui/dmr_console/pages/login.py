@@ -13,14 +13,15 @@ import logging
 from fastapi.responses import RedirectResponse
 from nicegui import ui
 
+from dmr_console import engineviews as EV
 from dmr_console import prefs
 from dmr_console.app import TITLE, ConsoleUi
 from dmr_console.components import kit
-from dmr_console.components.statusbar import StatusBarView
+from dmr_console.components.statusbar import ENGINE_LOGIN_BANNER, ENGINE_LOGIN_TEXT, StatusBarView
 from dmr_console.components.theme import STYLE_TAG
 from dmr_console.i18n import HTML_LANG, LOCALE_NAMES, LOCALES, N_, reset_locale, tr, use_locale
 from dmr_console.pages.shell import LOGIN_MESSAGES, apply_document, theme_preference
-from dmr_console.state import build_status_bar, utility_enabled
+from dmr_console.state import Banner, build_status_bar, utility_enabled
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +98,10 @@ def register(console: ConsoleUi) -> None:
         def refresh_view() -> None:
             bar = build_status_bar(None, probe.link.status, now_ms=console.clock.now_ms(), fetched_ms=None, tz=console.tz,
                                    env_hint=probe.env)
-            view.update_banners(bar.banners)
+            if EV.is_engine(None, probe.env):  # P4 §6.4：引擎模式的环境徽标（登录后外壳再显示演练 / 真实）
+                view.update_banners(bar.banners + (Banner(ENGINE_LOGIN_BANNER, tr(ENGINE_LOGIN_TEXT), "warn"),))
+            else:
+                view.update_banners(bar.banners)
             button.enabled = utility_enabled(probe.link.status) and not state["busy"]
 
         async def submit() -> None:

@@ -30,6 +30,10 @@
 
 **分层说明**：``api`` 与本模块同为第 7 层，按分层表互相不能静态导入，所以控制接口的几样东西（ApiContext、create_app、
 write_local_token、日志抹令牌）经 ``importlib`` 按名字取（见 ``_api``）。把本模块挪到 ``api`` 之上后可改成普通导入。
+
+**引擎模式**（``DMR_ENV=engine``）：交易由 bit/ 多币种引擎做，内核不装配自己的交易部件，只写桥接文件、只读引擎账本、
+把操作换成指令。入口只有两处判断（``refusal_reason``、``build_kernel``），其余都在文件后半的「引擎模式」一节
+（``EngineKernel``、``_build_engine_kernel``、``_assemble_engine``）；别的环境走不到那里。
 """
 from __future__ import annotations
 
@@ -155,7 +159,7 @@ class StartRefused(KernelError):
 
 def refusal_reason(settings: Settings) -> str | None:
     """能启动返回 None，否则返回拒绝的原因。本轮只实现替身环境。"""
-    if settings.environment is Environment.STANDIN:
+    if settings.environment in (Environment.STANDIN, Environment.ENGINE):
         return None
     return (f"本轮只能在替身环境（DMR_ENV=standin）下运行内核，当前环境是 {settings.environment.value}："
             "Binance 私有接口要在接入 Demo Trading 时实现，在那之前拒绝启动")
@@ -871,7 +875,7 @@ def _read_standin_token(settings: Settings) -> str:
 
 def build_kernel(settings: Settings, *, clock: Clock | None = None, transport: Transport | None = None,
                  crash: CrashRegistry | None = None, recovery_factory: Callable[..., Any] | None = None,
-                 listsync: Any = "auto") -> Kernel:
+                 listsync: Any = "auto", adapter: ExchangeAdapter | None = None) -> Kernel:
     """只构造、不启动。打开账本（迁移前自动在线备份）、写本机令牌，别的什么也不做：不连交易所、不起任务。
 
     ``listsync`` 缺省 ``"auto"``：生产路径（没有传 ``transport``）造真正的 ``listsync.ListSync``（只拉 ``settings.list_url``），
@@ -881,6 +885,8 @@ def build_kernel(settings: Settings, *, clock: Clock | None = None, transport: T
     reason = refusal_reason(settings)
     if reason is not None:
         raise StartRefused(reason)
+    if settings.engine_mode:  # 引擎模式另走一套装配（见下面的 _build_engine_kernel）；``adapter`` 只有这条路用（测试注入假的适配层）
+        return _build_engine_kernel(settings, clock=clock, crash=crash, listsync=listsync, adapter=adapter)
     clock = clock if clock is not None else SystemClock()
     production = transport is None
     if transport is None:
@@ -1009,6 +1015,592 @@ def _make_listsync(settings: Settings, **parts: Any) -> Any:
         log.warning("名单同步模块还没有提供 ListSync：模型 1 拿不到名单")
         return None
     return cls(url=settings.list_url, **parts)
+
+
+# ---------------------------------------------------------------- 引擎模式（DMR_ENV=engine）
+#
+# 交易由 bit/ 多币种引擎做，内核只做三件事：往桥接目录写设置、名单和指令；只读打开引擎的账本给接口用；监视引擎的心跳。
+# 内核自己的交易部件（协调者、登记簿、意图、订单、入账、风控闸、上限、对账、保护单管理、旧入口互斥、守护、模型 1、接管）
+# 都不装配，``EngineKernel`` 上对应的字段是 None；不构造写权限令牌，适配层只有公共读方法。
+# 缺省模式进不到这一节：入口只有 ``refusal_reason`` 和 ``build_kernel`` 里各一处判断。这一节用到的桥接模块、
+# 引擎账本读取器、Binance 适配层都在函数体里导入，缺省模式不加载它们。
+
+# 引擎模式的作业名（注册进调度器时也用它做作业号）。list_poll 不在表里：有名单同步时由 _ensure_list_job 另加
+ENGINE_JOB_NAMES = ("heartbeat", "seat_expiry", "server_time", "rules_refresh", "bar_close_short", "bar_close_long",
+                    "ledger_backup", "ledger_checkpoint", "bridge_write", "engine_watch",
+                    "engine_ledger_backup")   # 第二阶段 K-8（WP-15）：引擎账本每小时在线备份
+BRIDGE_WRITE_S = 10  # 重写 settings.json、watchlist.json 的间隔（引擎按 60 秒判新鲜）
+ENGINE_WATCH_S = 10  # 引擎监视的间隔
+__all__ += ["BRIDGE_WRITE_S", "ENGINE_JOB_NAMES", "ENGINE_WATCH_S", "EngineKernel"]
+
+STUB_FRESH_MS = 30_000  # 替身内核写的设置文件在这么久以内算「它还在写」
+ENGINE_BAR_KEYS = ("kline_delay_s", "timeframe_short", "timeframe_long")  # 这三项变了要重排两个 K 线作业
+_STUB_BOOT_PREFIX = "stub-"
+# 写指令的操作（操作类型的取值）→ 指令的种类；其余操作不写指令
+_ENGINE_COMMAND_KINDS = {"close_one": "close_one", "partial_close": "partial_close", "close_all": "close_all",
+                         "switch": "switch_model"}
+
+
+@dataclass(eq=False, repr=False)
+class EngineKernel(Kernel):
+    """引擎模式的内核。启动、关停的骨架沿用 ``Kernel``（生命周期阶段、调度器、控制接口），换掉的是装配内容和启动顺序。"""
+
+    engine: Any = None  # bridge.EngineBridge（门面；和 app.state.engine、OpsDeps.engine 是同一个对象）
+    engine_tasks: Any = None  # ops.common.EngineTasks（和 OpsDeps.engine_tasks 是同一个对象）
+    writer_lock: Any = None  # bridge.acquire_writer_lock 的返回值，关停最后一步释放
+
+    def __post_init__(self) -> None:
+        if not self.jobs:
+            self.jobs = {name: getattr(self, f"_job_{name}") for name in ENGINE_JOB_NAMES}
+        super().__post_init__()
+        self._start_ms: int | None = None  # 本次 start() 开始的时刻（内核时钟）：重启收尾只收早于它开始的操作
+
+    # ================================================================ 启动
+
+    async def start(self, *, serve_http: bool = True, run_jobs: bool = True) -> None:
+        """引擎模式的启动顺序。两个参数的含义同 ``Kernel.start``。失败时异常原样抛出，已经起来的部分由调用方 ``stop()`` 收尾。
+
+        要点：桥接文件在取合约清单之前就写第一遍（内核一起来设置就是新的；这时名单还没拉取，写出的是无效，引擎不会新开仓）；
+        监视的第一次检查在控制接口之前（受理操作的时候监视已经有了引擎启动编号的基线）；没有重启恢复，只把上次没做完的
+        操作收尾。"""
+        if self._phase != "built":
+            if self._phase in ("stopping", "stopped"):
+                raise RuntimeError("内核已经停止，不能重新启动：请重新装配一个内核（build_kernel）")
+            raise RuntimeError("内核已经启动过（Kernel 是一次性对象）")
+        self._phase = "starting"
+        self._start_ms = self.clock.now_ms()  # 只记这一次；第 9 步的收尾拿它分辨「上次留下的」和「这次启动里新受理的」
+        # 1 配置与模型状态；引擎模式只认模型一、模型二，不接受带着抑制原因的旧账本
+        await self.config.load()
+        self._apply_config()
+        await self.modelstate.load()
+        self._check_model_state()
+        # 2 总线与告警
+        await self.bus.start()
+        await self.notifier.start()
+        # 3 名单作业、操作服务（一键全平与切换）
+        self._ensure_list_job()
+        await self._start_ops()
+        # 4 桥接写入：立刻写第一遍 settings.json 和 watchlist.json
+        await self.engine.writer.start()
+        # 5 调度器（先写一次内核心跳）
+        if run_jobs:
+            await self._start_scheduler()
+        # 6 合约清单（公共接口；取不到只记警告并安排重试）
+        await self._refresh_rules_at_start()
+        # 7 引擎监视的第一次检查：记下启动编号的基线和链路状态。必须在控制接口之前
+        await self.engine.watch.start()
+        # 8 控制接口
+        if serve_http:
+            await self._start_http()
+        # 9 上次进程退出时没做完的操作：按回执或按中断收尾
+        await self._close_interrupted_operations()
+        # 10 其余定时作业；配置里的周期、取数延迟变了就重排 K 线作业
+        if run_jobs:
+            self._register_engine_jobs()
+            self._reactions.append(self.bus.subscribe(ConfigChanged, self._on_engine_config_changed,
+                                                      name="scheduler.engine_config"))
+        self._phase = "running"
+        log.info("内核已启动：环境 %s，控制接口 %s，定时作业 %s", self.settings.environment.value,
+                 f"{self.settings.kernel_host}:{self.settings.kernel_port}" if serve_http else "未起",
+                 "已注册" if run_jobs else "未注册")
+
+    def _check_model_state(self) -> None:
+        """全新的账本是模型一、没有抑制原因。带着抑制原因的是别的环境用过的账本：引擎模式下清除它们的部件都不装配，
+        带着任何一个，「启动」永远不被允许。与其留一个永远开不了闸的内核，不如启动时说清楚。"""
+        from dmr_kernel.core.modelstate import SUPPRESSION_LABELS
+
+        snap = self.modelstate.current()
+        if snap.active_model is Model.M3:
+            raise KernelError("引擎模式只支持模型一、模型二；账本里的生效模型是 m3")
+        if snap.suppressions:
+            names = "、".join(label for item, label in SUPPRESSION_LABELS.items() if item in snap.suppressions)
+            raise KernelError(f"账本里留有抑制原因（{names}）：这是别的环境用过的账本。"
+                              "引擎模式没有能清除它们的部件，请换一个全新的数据目录")
+
+    def _register_engine_jobs(self) -> None:
+        plan = (
+            ("seat_expiry", SHORT_TASK_S),
+            ("server_time", MINUTE_S),
+            ("rules_refresh", HOUR_S),
+            ("ledger_backup", HOUR_S),
+            ("ledger_checkpoint", HOUR_S),
+            ("bridge_write", BRIDGE_WRITE_S),
+            ("engine_watch", ENGINE_WATCH_S),
+            ("engine_ledger_backup", HOUR_S),          # 第二阶段 K-8
+        )
+        for name, seconds in plan:
+            self._add_interval(name, seconds)
+        for name, trigger in self._bar_triggers().items():
+            self._add_job(name, trigger)
+        if self.listsync is not None:
+            self._add_interval("list_poll", int(self.config.get("list_poll_s")))
+            first_run = DateTrigger(run_date=datetime.now(UTC) + timedelta(seconds=1), timezone=UTC)
+            self.scheduler.add_job(  # 启动后马上拉一次，不用等一个间隔
+                self._tracked("list_poll"), first_run, id="list_poll_first", name="list_poll_first", max_instances=1,
+                coalesce=True, misfire_grace_time=None, replace_existing=True)
+
+    def _on_engine_config_changed(self, event: ConfigChanged) -> None:
+        """K 线作业的触发时刻在注册时按当时的周期算好：周期或取数延迟一变就重排，否则把周期改小之后会漏根。"""
+        if event.key not in ENGINE_BAR_KEYS or self.scheduler is None or not self.scheduler.running:
+            return
+        for name, trigger in self._bar_triggers().items():
+            if self.scheduler.get_job(name) is not None:
+                self.scheduler.reschedule_job(name, trigger=trigger)
+        log.info("K 线作业已按新配置重排：短周期 %s，长周期 %s，延迟 %s 秒", self.config.get("timeframe_short"),
+                 self.config.get("timeframe_long"), self.config.get("kline_delay_s"))
+
+    # ================================================================ 监控集合、恢复
+
+    async def monitored_symbols(self) -> list[str]:
+        """K 线要取的合约（交易所原始代码，排序）：当前名单成员 + 引擎持仓的币。这是页面会去看的那些币。
+
+        两样各兜一层（P4 §4.5）：名单判定出错只用引擎持仓的币，持仓读不出只用名单成员，两样都失败是空表；
+        一根 K 线的落盘不因为其中一样出错而整批失败。"""
+        found: set[Any] = set()
+        try:
+            content, _view = await self.engine.watchlist()
+            found |= {item.get("symbol") for item in content.get("members") or ()}
+        except Exception:
+            log.exception("K 线监控集合：取名单成员出错，这一次只用引擎持仓的币")
+        try:
+            found |= {record.symbol for record, _row in await self.engine.positions()}
+        except Exception:
+            log.exception("K 线监控集合：取引擎持仓出错，这一次只用名单成员")
+        return sorted(symbol for symbol in found if isinstance(symbol, str) and symbol)
+
+    async def tracked_symbols(self) -> list[str]:
+        """引擎模式没有成交补拉：成交由引擎自己记。"""
+        return []
+
+    async def rerun_recovery(self) -> Any:
+        raise KernelError("引擎模式没有重启恢复")
+
+    # ================================================================ 合约清单（P4 §4.15：刷新成功也记一条）
+    #
+    # 函数体照基类写，只多「刷新成功记一条 INFO」。不能先调基类、再看清单非空就记：刷新失败而旧清单还在时
+    # 基类只记警告，那样会在失败之后紧跟一条「已刷新」。
+
+    async def _refresh_rules_at_start(self) -> None:
+        if not await self.rules.refresh(self.adapter):
+            log.warning("启动时没有读到合约清单（交易所读不到或清单为空）")
+            self._retry_rules_soon()
+            return
+        log.info("合约清单已刷新：%s 个合约（Binance 公共行情）", len(self.rules.all()))
+
+    async def _job_rules_refresh(self) -> None:
+        if not await self.rules.refresh(self.adapter):
+            log.warning("合约清单刷新失败，继续使用旧清单" if self.rules.all() else "合约清单刷新失败，目前没有任何清单可用")
+            self._retry_rules_soon()
+            return
+        log.info("合约清单已刷新：%s 个合约（Binance 公共行情）", len(self.rules.all()))
+
+    # ================================================================ 上次没做完的操作
+
+    async def _close_interrupted_operations(self) -> None:
+        """上次进程退出时还没到终态的操作：写了指令的按引擎的回执记，没有回执的和不写指令的记为中断
+        （没有回执而指令还在等引擎处理的记为结果未知）。
+
+        只收开始时刻早于本次 ``start()`` 开始时刻的操作：控制接口（第 8 步）先于收尾（第 9 步）打开，这中间受理的
+        操作不是上次留下的，它的后台任务还在跑。
+        引擎模式跳过重启恢复，原来由恢复做的这件事在这里补上。操作锁不用管：模型状态加载时已经全部清掉。
+        一个操作记不下来不挡别的操作（它留在进行中，下次启动再收）。"""
+        from dmr_kernel.ledger import repo_recovery
+
+        records = await self.ledger.read(repo_recovery.active_operations)
+        link: tuple[str, str | None] | None = None
+        for record in records:
+            if self._start_ms is not None and record.started_ms >= self._start_ms:
+                continue  # 本次启动开始之后才登记的操作：不是上次没做完的
+            try:
+                kind = _ENGINE_COMMAND_KINDS.get(record.op_type.value)
+                if kind is not None and link is None:
+                    link = await self._engine_link_now()
+                await self._close_interrupted(record, kind, link)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("启动收尾：操作 %s 没能记成终态（留在进行中，下次启动再收）", record.op_id)
+
+    async def _engine_link_now(self) -> tuple[str, str | None]:
+        try:
+            return await self.engine.link()
+        except Exception as exc:
+            log.exception("启动收尾：读引擎链路状态出错")
+            return "missing", f"读链路状态时出错（{type(exc).__name__}）"
+
+    async def _engine_model_now(self) -> str | None:
+        """引擎现在的模型（现读）；账本读不到是 None。"""
+        snap = await self.engine.snapshot(max_age_ms=0)
+        model = snap.state.get("model") if snap.available else None
+        return model if isinstance(model, str) and model else None
+
+    async def _pending_command(self, cid: str) -> dict | None:
+        """这条指令是不是还在等引擎处理（在指令目录里、没有回执、没过期）。读指令目录出错时按「不是」处理，只记日志。"""
+        try:
+            return await self.engine.pending_command(command_op_id=cid)
+        except Exception:
+            log.exception("启动收尾：读指令目录出错，指令 %s 按没有在等引擎处理收尾", cid)
+            return None
+
+    async def _close_interrupted(self, record: Any, kind: str | None, link: tuple[str, str | None] | None) -> None:
+        from dmr_kernel.bridge import command_op_id
+        from dmr_kernel.core.types import OperationStatus
+        from dmr_kernel.ops import common as ops_common
+
+        op_id, op_type = record.op_id, record.op_type.value
+        if kind is None:  # 启动、停止这类不写指令的操作：没有回执可看
+            await self.operations.finish(op_id, OperationStatus.ABORTED, result={
+                "interrupted": True, "reason": "内核重启时这个操作还没做完", "op_type": op_type})
+            log.warning("启动收尾：操作 %s（%s）在内核重启时还没做完，已记为中断", op_id, op_type)
+            return
+        is_switch = kind == "switch_model"
+        kernel_model = self.modelstate.current().active_model.value
+        cid = command_op_id(op_id)
+        ack = await self.engine.commands.read_ack(cid)
+        pending = await self._pending_command(cid) if ack is None else None
+        if pending is not None:
+            # 没有回执，但指令还在指令目录里、没过期：引擎可能照常执行。记结果未知（不是中断），
+            # 并像运行时等回执超时那样登记，回执晚到时监视发一条 engine_late_ack
+            expires = pending["expires_ms"]
+            try:  # 外来指令文件的 expires_ms 可能超出日期范围（P4 §4.11）：换算不了给「时间未知」，照常记结果未知
+                expires_text = datetime.fromtimestamp(expires / 1000, tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S UTC")
+            except (OverflowError, OSError, ValueError, TypeError):
+                expires_text = "时间未知"
+            waiting: dict[str, Any] = {
+                "interrupted": True,
+                "reason": f"指令还在等引擎处理，最晚 {expires_text} 过期；引擎可能照常执行，请先看持仓再决定是否重发",
+                "op_type": op_type, "command_op_id": cid, "expires_ms": expires}
+            if is_switch:  # 切换：写上两边各是什么模型
+                waiting.update(active_model=kernel_model, engine_model=await self._engine_model_now())
+            await self.operations.finish(op_id, OperationStatus.UNKNOWN, result=waiting)
+            watch = getattr(self.engine, "watch", None)
+            if watch is not None:
+                try:
+                    watch.note_timeout(op_id, cid)
+                except Exception:
+                    log.exception("启动收尾：操作 %s 登记等回执超时出错", op_id)
+            log.warning("启动收尾：操作 %s（%s）的指令还在等引擎处理（最晚 %s 过期），已记为结果未知", op_id, op_type,
+                        expires_text)
+            return
+        if ack is None:
+            result: dict[str, Any] = {
+                "interrupted": True, "reason": "内核重启时这个操作还没做完；指令是否已被引擎执行，请看持仓页和引擎的回执",
+                "op_type": op_type, "command_op_id": cid}
+            if is_switch:  # 切换：写上两边各是什么模型
+                result.update(active_model=kernel_model, engine_model=await self._engine_model_now())
+            await self.operations.finish(op_id, OperationStatus.ABORTED, result=result)
+            self.notifier.raise_alert(
+                AlertLevel.WARNING, "operation_interrupted",
+                f"操作 {op_id}（{op_type}）在内核重启时还没做完，也没有引擎的回执，已记为中断；"
+                "指令是否已被引擎执行，请看持仓页和引擎的回执", dedupe_key=f"operation_interrupted:{op_id}")
+            return
+
+        # 有回执：状态的换算和操作进行时用的是同一张表（ops.common 里的那一份，不另抄）
+        status, message = ops_common.ack_verdict(ack)
+        mode, finished, warnings = ack.get("mode"), ack.get("finished_ms"), ack.get("warnings")
+        link_state, link_reason = link if link is not None else ("missing", None)
+        common: dict[str, Any] = {
+            "engine": True, "command_op_id": cid, "kind": kind,
+            "ack_status": ops_common.ack_text(ack.get("status")), "reason": ops_common.ack_text(ack.get("reason")),
+            "warnings": [str(item) for item in warnings] if isinstance(warnings, list) else [],
+            "mode": mode if mode in ("dry", "live") else None,
+            "finished_ms": finished if isinstance(finished, int) and not isinstance(finished, bool) else None,
+            "waited_ms": 0,  # 这一次没有等：回执是重启之后直接读到的
+            "message": message, "engine_link": link_state, "engine_link_reason": link_reason}
+        if not is_switch:
+            rows = None
+            result = {**common, "recovered_after_restart": True}
+            if kind in ("close_one", "partial_close"):  # 和正常路径相同的七个键（P4 §4.17）
+                result = {**common, **ops_common.close_keys_from_ack(status, ack), "recovered_after_restart": True}
+            if kind == "close_all":  # 没有预览时的持仓可对：每一行的 position_id 都是 None，行靠币种、方向辨认
+                rows = await self.engine.per_position_rows(ack, [])
+                result = {**common, "per_position": rows, "recovered_after_restart": True}
+            await self.operations.finish(op_id, status, result=result, per_position=rows)
+            log.info("启动收尾：操作 %s（%s）按引擎的回执记为 %s", op_id, op_type, status.value)
+            return
+
+        # 切换模型：提交在 set_active_model。回执是 ok 而内核的生效模型没改，说明内核在两步之间退出了
+        gate = self.modelstate.current().gate.value
+        if status is OperationStatus.SUCCEEDED:
+            engine_model = await self._engine_model_now()
+            if engine_model is None:  # 账本读不到：登记切换时写进 scope 的就是目标模型
+                engine_model = record.scope if isinstance(record.scope, str) and record.scope else None
+            if engine_model == kernel_model:
+                result = {"status": "succeeded", "active_model": kernel_model, "engine_model": engine_model,
+                          "gate": gate, "detail": "引擎已执行切换，内核的生效模型已是目标模型",
+                          "recovered_after_restart": True, "engine": common}
+            else:
+                status = OperationStatus.PARTIAL
+                shown = engine_model or "未知"
+                result = {"status": "partial", "active_model": kernel_model, "engine_model": engine_model,
+                          "gate": gate,
+                          "reason": (f"引擎已切到 {shown}，内核重启时还没来得及改，仍是 {kernel_model}。"
+                                     f"请在网页上再切一次到 {shown}"),
+                          "recovered_after_restart": True, "engine": common}
+                # 不在这里改生效模型：模型只由有口令、有审计的切换操作来改
+                self.notifier.raise_alert(
+                    AlertLevel.WARNING, "engine_model_mismatch",
+                    f"引擎的模型是 {shown}，内核的生效模型是 {kernel_model}：引擎不会新开仓。"
+                    f"在网页上切换到 {shown} 即可对齐",
+                    dedupe_key=f"engine_model_mismatch:{kernel_model}:{shown}")
+        else:
+            result = {"status": status.value, "active_model": kernel_model,
+                      "engine_model": await self._engine_model_now(), "gate": gate, "reason": message,
+                      "recovered_after_restart": True, "engine": common}
+        await self.operations.finish(op_id, status, result=result)
+        log.info("启动收尾：切换操作 %s 按引擎的回执记为 %s", op_id, status.value)
+
+    # ================================================================ 作业
+
+    async def _job_list_poll(self) -> None:
+        """拉取一次名单，紧接着让名单判定看一眼这次的结果。两句之间没有 await，下一次拉取插不进来：
+        每一次拉取的结果都被看到，「平台说无效之后再超时一次」不会把已作废的名单判回有效。"""
+        await super()._job_list_poll()
+        try:
+            self.engine.lists.observe()
+        except Exception:
+            log.exception("名单拉取之后让名单判定看这一次的结果时出错（下一次写入、下一次请求照常会看）")
+
+    async def _job_bridge_write(self) -> None:
+        await self.engine.writer.tick()
+
+    async def _job_engine_watch(self) -> None:
+        await self.engine.watch.tick()
+
+    async def _job_engine_ledger_backup(self) -> None:
+        """第二阶段 K-8（WP-15）：引擎账本每小时在线备份到 ``backup_dir/engine/``（源库只读打开，WAL 下不挡引擎写）。
+        读不到指向文件：记一行日志就返回（没有引擎就没有账本），不告警。备份失败告警（WARNING，去重）。"""
+        from dmr_kernel.ledger.backup import online_backup
+        from dmr_kernel.ledger.engine_reader import EngineLedgerUnavailable, read_pointer
+
+        try:
+            pointer = await asyncio.to_thread(read_pointer, self.engine.layout.root)
+        except EngineLedgerUnavailable as exc:
+            log.info("引擎账本备份：读不到指向文件（%s），这一次不备份", exc.reason)
+            return
+        source = self.engine.layout.root / pointer.db_file
+        dest = self.settings.backup_dir / "engine"
+        try:
+            target = await asyncio.to_thread(online_backup, source, dest, now_ms=self.clock.now_ms(),
+                                             label=f"engine-{pointer.mode}")
+        except Exception as exc:
+            log.error("引擎账本在线备份失败（%s）：%s", dest, type(exc).__name__)
+            self.notifier.raise_alert(AlertLevel.WARNING, "engine_ledger_backup_failed",
+                                      f"引擎账本在线备份失败（{dest}）：{type(exc).__name__}",
+                                      dedupe_key="engine_ledger_backup_failed")
+            return
+        log.info("引擎账本已在线备份：%s", target)
+
+    # ================================================================ 关停（碰到未装配部件的钩子，重写成对 None 安全）
+    #
+    # 关停时不再多写一遍 settings.json：内核停了以后文件自然变旧，引擎 60 秒后停止新开仓。
+
+    async def _hook_ops_stop(self) -> None:
+        await super()._hook_ops_stop()
+        if self.engine_tasks is not None:  # 还在后台等回执的操作：任务取消，操作留在进行中，下次启动按回执收尾
+            await self.engine_tasks.stop()
+
+    async def _hook_protection_stop(self) -> None:
+        # 先停监视、后停写入器（P4 §4.1）：监视的检查会让写入器重写，写入器停了以后不能再有检查在跑
+        watch = getattr(self.engine, "watch", None)
+        if watch is not None:
+            await watch.stop()
+        await self.engine.writer.stop()
+
+    async def _hook_coordinator_stop(self) -> None:
+        return None
+
+    async def _hook_guard_stop(self) -> None:
+        return None
+
+    async def _hook_unsubscribe(self) -> None:
+        for subscription in self._reactions:
+            subscription.cancel()
+        self._reactions = []
+
+    async def _hook_legacy_release(self) -> None:
+        if self.writer_lock is not None:
+            self.writer_lock.release()
+
+    async def _last_resort(self) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.ledger.close(), LAST_RESORT_S)
+        with contextlib.suppress(Exception):
+            if self.writer_lock is not None:
+                self.writer_lock.release()
+
+
+def _stub_is_writing(settings_path: Path, now_ms: int) -> bool:
+    """桥接目录里的 settings.json 是不是替身内核（control_stub）刚写的：启动编号以 ``stub-`` 开头，并且写入时刻距现在
+    不到 30 秒。文件不存在、读不了、内容不是这个样子，都不算。"""
+    import json
+
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    boot_id, written_ms = data.get("kernel_boot_id"), data.get("written_ms")
+    if not isinstance(boot_id, str) or not boot_id.startswith(_STUB_BOOT_PREFIX):
+        return False
+    if isinstance(written_ms, bool) or not isinstance(written_ms, int):
+        return False
+    return now_ms - written_ms < STUB_FRESH_MS
+
+
+def _prepare_bridge_dir(layout: Any) -> None:
+    """桥接目录不存在就建出来；存在时必须是可读、可写、可进入的目录。``control/`` 和它下面的指令、回执目录已存在就不动。"""
+    root = layout.root
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if not os.access(root, os.R_OK | os.W_OK | os.X_OK):
+            raise KernelError(f"桥接目录不可用：{root}（没有读、写或进入的权限）")
+        for path in (layout.control, layout.commands, layout.acks):
+            path.mkdir(exist_ok=True)
+    except OSError as exc:
+        raise KernelError(f"桥接目录不可用：{root}（{type(exc).__name__}：{exc.strerror or exc}）") from None
+
+
+def _build_engine_kernel(settings: Settings, *, clock: Clock | None, crash: CrashRegistry | None, listsync: Any,
+                         adapter: ExchangeAdapter | None) -> EngineKernel:
+    """引擎模式的 ``build_kernel``：先查桥接目录、取写入方的独占锁、确认没有替身内核在写，再打开账本、装配。
+
+    只构造、不启动。任何一项检查不过抛 ``KernelError``（已经拿到的写入锁先释放）；打开账本之后出任何异常，
+    关账本、释放写入锁、原样抛出（``build_kernel`` 自己的收尾在这个分支之后，管不到这里）。
+    ``listsync`` 是 ``"auto"`` 时造真正的名单同步；测试传 ``None`` 或替身对象。"""
+    from dmr_kernel.bridge import acquire_writer_lock, bridge_layout
+
+    clock = clock if clock is not None else SystemClock()
+    bridge_dir = settings.bridge_dir
+    if bridge_dir is None or not Path(bridge_dir).is_absolute():
+        raise KernelError("引擎模式需要桥接目录（DMR_BRIDGE_DIR）")
+    layout = bridge_layout(bridge_dir)
+    _prepare_bridge_dir(layout)
+    try:
+        writer_lock = acquire_writer_lock(layout)
+    except BlockingIOError:
+        raise KernelError("另一个内核正在往这个桥接目录写设置") from None
+    except OSError as exc:
+        raise KernelError(f"桥接目录不可用：{layout.root}（写入锁建不出来，{type(exc).__name__}："
+                          f"{exc.strerror or exc}）") from None
+    try:
+        if _stub_is_writing(layout.settings, clock.now_ms()):
+            raise KernelError("替身内核（control_stub）正在往这个桥接目录写设置，先把它停掉")
+        # P4 §5.2、§13 M1：替身写入检查通过之后写部署标记；写不成内核不启动（没有标记，命令行就认不出引擎模式）
+        from dmr_kernel.bridge import kernel_pointer_path, write_kernel_pointer
+
+        try:
+            write_kernel_pointer(layout, settings, os.getpid(), clock.now_ms())
+        except Exception as exc:
+            raise KernelError(f"部署标记写不进去：{kernel_pointer_path(layout)}（{type(exc).__name__}："
+                              f"{getattr(exc, 'strerror', None) or exc}）") from None
+        ledger = Ledger.open(settings.db_path, backup_dir=settings.backup_dir, clock=clock)
+    except BaseException:
+        writer_lock.release()
+        raise
+    try:
+        if adapter is None:  # 公共行情：没有密钥，写方法一律不可用
+            from dmr_kernel.exchange.binance import BinanceAdapter
+
+            adapter = BinanceAdapter()
+        return _assemble_engine(settings, clock, crash, ledger, adapter=adapter, listsync=listsync,
+                                production=listsync == "auto", writer_lock=writer_lock)
+    except BaseException:
+        ledger.close_sync()
+        writer_lock.release()
+        raise
+
+
+def _assemble_engine(settings: Settings, clock: Clock, crash: CrashRegistry | None, ledger: Ledger, *,
+                     adapter: ExchangeAdapter, listsync: Any, production: bool, writer_lock: Any) -> EngineKernel:
+    from dmr_kernel.bridge import EngineBridge, bridge_layout, new_kernel_boot_id
+    from dmr_kernel.bridge import views as engine_views
+    from dmr_kernel.bridge.watch import EngineWatch
+    from dmr_kernel.bridge.writer import BridgeWriter, CommandChannel, WatchlistSource
+    from dmr_kernel.ledger.engine_reader import EngineReader
+    from dmr_kernel.ops.close_all import EngineCloseAll
+    from dmr_kernel.ops.common import EngineTasks
+    from dmr_kernel.ops.switch import EngineSwitch
+
+    bus = EventBus()
+    if crash is None:
+        crash = CrashRegistry(live=settings.is_live, process_exit=True)
+    if settings.crashpoint:
+        crash.arm(settings.crashpoint)
+    notifier = Notifier(ledger, bus, clock, urls=settings.alert_urls)
+    heartbeat = Heartbeat(settings.var_dir / "kernel" / "heartbeat.json", clock, pid=os.getpid())
+    config = ConfigStore(ledger, bus, clock, settings.environment, deploy_switch=settings.model3_deploy_switch)
+    cfg = config.get
+    modelstate = ModelStateService(ledger, bus, clock)
+    rules = InstrumentRules(clock)
+    server_clock = ServerClock(clock)
+    candles = CandleService(adapter, ledger, bus, clock, server_clock, config_get=cfg)
+    models = engine_views.engine_models()  # 三个模型的按钮文字；不是内核自己的模型对象
+    operations = Operations(ledger, clock, bus)
+    config_ops = ConfigOps(operations, config)
+
+    local_token = _api("auth").write_local_token(settings.local_token_path)  # 0600
+    context = _api("context").ApiContext(
+        settings=settings, clock=clock, ledger=ledger, bus=bus, modelstate=modelstate, registry=None,
+        config=config, riskgate=None, limits=None, notifier=notifier, models=models, local_token=local_token,
+        heartbeat_path=heartbeat.path,
+        ops_wiring=OpsWiring(coordinator=None, adapter=adapter, rules=rules, orders=None))
+    app = _api("app").create_app(context)
+    app.state.config_ops = config_ops
+    app.state.candles = candles  # /candles 在账本不足时用它补数（公共行情）
+
+    # 桥接：名单判定全进程只有一个出口，写入器和门面拿的是同一个对象（文件、名单页、状态条因此是同一个结论）
+    layout = bridge_layout(settings.bridge_dir)
+    kernel_boot_id = new_kernel_boot_id()
+    lists = WatchlistSource(list_view=lambda: context.list_view(), rules=rules, clock=clock)  # 晚绑定：下面才赋值
+    writer = BridgeWriter(layout=layout, clock=clock, bus=bus, ledger=ledger, notifier=notifier,
+                          modelstate=modelstate, config_get=cfg, watchlist=lists, kernel_boot_id=kernel_boot_id)
+    engine = EngineBridge(layout=layout, clock=clock, reader=EngineReader(layout.root, now_ms=clock.now_ms),
+                          writer=writer, commands=CommandChannel(layout=layout, clock=clock), config_get=cfg,
+                          lists=lists, kernel_boot_id=kernel_boot_id)
+    watch = EngineWatch(engine=engine, clock=clock, bus=bus, notifier=notifier, modelstate=modelstate,
+                        config_get=cfg, rules=rules,   # 第二阶段 K-6：交易层告警的阈值、合约清单、告警水位文件
+                        marks_file=settings.var_dir / "kernel" / "engine-watch-marks.json")
+    engine.watch = watch
+    if getattr(settings, "engine_rescue_unit", None) is not None:  # X1 §3.11：通道开关设了才造；只有这里传真的启动命令
+        from dmr_kernel.bridge import rescue
+        engine.rescue = rescue.RescueChannel(root=layout.root, clock=clock, unit=settings.engine_rescue_unit,
+                                             snapshot=engine.snapshot, ledger=ledger, notifier=notifier,
+                                             run=rescue.real_systemctl_run,
+                                             scope=getattr(settings, "engine_rescue_scope", "user"))
+    engine.writer.boot_guard = watch.boot_changed  # 写之前比一次引擎的启动编号：变了就先按已停止写出
+    app.state.engine = engine  # 只读接口据此走引擎分支
+
+    kernel = EngineKernel(
+        settings=settings, clock=clock, bus=bus, ledger=ledger, crash=crash, adapter=adapter, stream=None,
+        notifier=notifier, heartbeat=heartbeat, config=config, modelstate=modelstate, registry=None,
+        intents=None, orders=None, ingest=None, riskgate=None, limits=None, rules=rules,
+        server_clock=server_clock, candles=candles, coordinator=None, reconciler=None,
+        protection=None, legacy=None, guard=None, models=models, operations=operations,
+        config_ops=config_ops, app=app, engine=engine, engine_tasks=EngineTasks(), writer_lock=writer_lock)
+
+    # 操作服务：全应用一套；引擎和后台等回执的任务表事后填进它的 deps（启动、停止、平仓都经这两样走引擎分支）
+    ops_services = _api("routes_ops").build_ops_services(context, operations=operations)
+    ops_services.deps.engine = engine
+    ops_services.deps.engine_tasks = kernel.engine_tasks
+    app.state.ops_services = ops_services
+    kernel.close_all = EngineCloseAll(ops_services.deps, bus=bus)
+    kernel.switch = EngineSwitch(ops_services.deps, close_all=kernel.close_all, bus=bus)
+    app.state.bulk_ops = BulkOps(kernel.close_all, kernel.switch)
+    # 不设 app.state.m1、app.state.takeover_ops：五个逐仓接管接口自己答 501
+
+    # 名单同步原样复用；状态条和名单文件都经上面的 lists 取它的当前视图（没有接入时是 None）
+    context.list_view = lambda: None if kernel.listsync is None else kernel.listsync.current()
+    if production:
+        listsync = _make_listsync(settings, ledger=ledger, bus=bus, clock=clock, config_get=cfg, rules=rules,
+                                  notifier=notifier)
+    if listsync is not None and listsync != "auto":
+        kernel.set_listsync(listsync)
+    log.info("引擎模式：内核不装配自己的交易部件（协调者、登记簿、风控闸、对账、保护单管理、守护、模型 1、接管都没有），"
+             "不持有写权限令牌；桥接目录 %s，内核启动编号 %s", layout.root, kernel_boot_id)
+    return kernel
 
 
 # ---------------------------------------------------------------- 生产入口

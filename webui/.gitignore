@@ -2,6 +2,9 @@
 .venv-*/
 var/
 backup/
+# 引擎模式的运行目录（DMR_VAR_DIR=var-engine 等）与引擎账本在线备份（backup-engine/）
+var-*/
+backup-*/
 .nicegui/
 .git/
 __pycache__/

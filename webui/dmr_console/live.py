@@ -19,6 +19,7 @@ from datetime import tzinfo
 from typing import Any
 
 from dmr_console import candlerun as K
+from dmr_console import engineviews as EV
 from dmr_console.actions import Actions
 from dmr_console.client import KernelApi, KernelError, KernelUnreachable
 from dmr_console.clock import Clock
@@ -41,6 +42,16 @@ _ATTRS = {"state": "state", "positions": "positions", "external": "external", "a
 STATS_GROUPS = ("model", "ownership", "side", "symbol")  # 统计页的四张分组表，各向内核要一次
 # 统计页收益分析（v3）用的逐笔：按平仓时间新的在前，一次取到内核的单次上限（GET /trades 的 limit 最大 1000）
 STATS_TRADES_LIMIT = 1000
+# 引擎模式（P4）页面专属的部分：多币种任务页的列表与单币详情、订单成交页的订单与成交。和名单一样只有对应页面在线时才拉
+ENGINE_PARTS = ("engine_symbols", "engine_symbol", "orders", "engine_fills")
+_ATTRS.update({part: part for part in ENGINE_PARTS})
+ENGINE_FILLS_LIMIT = 200
+ENGINE_SYMBOL_CYCLES = 20
+# 第二阶段（C-6，§10 R-20 ②）：统计页的权益曲线是页面专属的部分（规则照 engine_fills：只有统计页在线时才拉），最近 7 天、500 点
+ACCOUNT_HISTORY_PART = "account_history"
+ACCOUNT_HISTORY_WINDOW_MS = 7 * 24 * 3_600_000
+ACCOUNT_HISTORY_POINTS = 500
+_ATTRS[ACCOUNT_HISTORY_PART] = ACCOUNT_HISTORY_PART
 
 
 def _item_id(item: Any) -> int | None:
@@ -95,6 +106,18 @@ class LiveController:
 
         self.fetched_ms: dict[str, int] = {}
         self.versions: dict[str, int] = {part: 0 for part in (*PARTS, "watchlist", "trades", "stats", "candles", "stats_trades")}
+        # 引擎模式（P4）：任务页、订单成交页的数据（缺省模式下不拉，一直是 None）
+        self.engine_symbols: dict | None = None
+        self.engine_symbol: dict | None = None  # 任务页点开的那一行（GET /engine/symbols/{symbol}）
+        self.engine_symbol_query: str | None = None
+        self.orders: dict | None = None
+        self.engine_fills: dict | None = None
+        self.engine_fills_query: dict[str, Any] = {"limit": ENGINE_FILLS_LIMIT}
+        self.versions.update({part: 0 for part in ENGINE_PARTS})
+        # 第二阶段（C-6）：统计页引擎分组下拉所选的那一种（同 stats_query 的做法记在控制器里）与权益曲线
+        self.engine_stats_group: str = EV.ENGINE_STATS_GROUP_DEFAULT
+        self.account_history: dict | None = None
+        self.versions[ACCOUNT_HISTORY_PART] = 0
         self.errors: dict[str, str] = {}
         self.link = LinkMonitor(clock)
         self.link_version = 0
@@ -117,6 +140,9 @@ class LiveController:
     # ------------------------------------------------------------ 视图
 
     def status_bar(self) -> StatusBar:
+        if EV.is_engine(self.state, self.env_hint):  # 引擎模式：另一套字段（P4，接口约定 §6.3）
+            return EV.build_engine_status_bar(self.state, self.link.status, now_ms=self._clock.now_ms(),
+                                              fetched_ms=self.fetched_ms.get("state"), tz=self.tz, env_hint=self.env_hint)
         return build_status_bar(self.state, self.link.status, now_ms=self._clock.now_ms(), fetched_ms=self.fetched_ms.get("state"),
                                 tz=self.tz, env_hint=self.env_hint)
 
@@ -140,6 +166,21 @@ class LiveController:
 
     def watchlist_summary(self) -> dict[str, str]:
         return watchlist_summary(self.watchlist, now_ms=self._clock.now_ms(), tz=self.tz)
+
+    def is_engine(self) -> bool:
+        """内核是不是引擎模式（``engineviews.is_engine``：看 ``/state.env``，还没有状态时看登录时探测到的环境）。"""
+        return EV.is_engine(self.state, self.env_hint)
+
+    def kline_query(self) -> dict[str, Any]:
+        """K 线页进页时用的查询。缺省模式就是记住的 ``candles_query``（原样）。引擎模式下周期只有设置里的短周期、长周期：
+        记住的周期不是其中之一时换成短周期（引擎还没拿到设置时保留原样）。"""
+        query = dict(self.candles_query)
+        if EV.is_engine(self.state, self.env_hint):
+            frames = [tf for tf, _ in EV.kline_timeframes(self.state)]
+            short = EV.default_kline_tf(self.state)
+            if short is not None and query.get("tf") not in frames:
+                query["tf"] = short
+        return query
 
     # ------------------------------------------------------------ 拉取
 
@@ -199,22 +240,36 @@ class LiveController:
     async def refresh_trades_if_due(self, *, max_age_s: float) -> bool:
         return await self._extra_if_due("trades", self.refresh_trades, max_age_s)
 
-    async def refresh_stats(self, query: dict[str, Any] | None = None) -> None:
-        """统计页用：``query`` 是时间范围（since_ms、until_ms）。按模型、归属、方向、合约各要一次分组，总览与混合仓取第一次的。"""
+    async def refresh_stats(self, query: dict[str, Any] | None = None, *, engine_group: str | None = None) -> None:
+        """统计页用：``query`` 是时间范围（since_ms、until_ms）。按模型、归属、方向、合约各要一次分组，总览与混合仓取第一次的。
+
+        第二阶段（C-6，§10 R-20 ②）：缺省模式的请求与结果形状完全不变。引擎模式下四张分组表照旧，另外只多要当前选中的那一种
+        引擎分组（``engine_group`` 给了就记住，缺省「程序」），结果另存 ``engine_groups``（``{"by", "groups"}``），并保留
+        第一份响应里的 ``engine_cost``、``engine_extra``。"""
         if query is not None:
             self.stats_query = dict(query)
+        if engine_group in EV.ENGINE_STATS_GROUPS:
+            self.engine_stats_group = engine_group
         wanted = dict(self.stats_query)
+        engine = EV.is_engine(self.state, self.env_hint)
+        chosen = self.engine_stats_group
 
         async def fetch() -> dict:
             token = self.session.token
-            results = await asyncio.gather(*(self.api.stats(token, group_by=g, **wanted) for g in STATS_GROUPS),
+            groups = (*STATS_GROUPS, chosen) if engine else STATS_GROUPS
+            results = await asyncio.gather(*(self.api.stats(token, group_by=g, **wanted) for g in groups),
                                            return_exceptions=True)
             failures = [r for r in results if isinstance(r, BaseException)]
             if failures:
                 raise next((f for f in failures if isinstance(f, KernelUnreachable)), failures[0])
             first = results[0] if isinstance(results[0], dict) else {}
-            return {"overall": first.get("overall"), "mixed": first.get("mixed"),
-                    "groups": {g: (r.get("groups") if isinstance(r, dict) else None) for g, r in zip(STATS_GROUPS, results)}}
+            out = {"overall": first.get("overall"), "mixed": first.get("mixed"),
+                   "groups": {g: (r.get("groups") if isinstance(r, dict) else None) for g, r in zip(STATS_GROUPS, results)}}
+            if engine:
+                last = results[-1] if isinstance(results[-1], dict) else {}
+                out.update({"engine_cost": first.get("engine_cost"), "engine_extra": first.get("engine_extra"),
+                            "engine_groups": {"by": chosen, "groups": last.get("groups")}})
+            return out
 
         await self._refresh_extra("stats", fetch)
 
@@ -248,6 +303,8 @@ class LiveController:
         base = await self.api.candles(token, **wanted)
         if self.closed:  # 基础请求在途时会话结束了：结果不会入库，也不再为它发加大请求
             return base
+        if EV.is_engine(self.state, self.env_hint):  # 引擎模式：周期表不同，不发加大请求（P4）
+            return self._engine_candles(base, wanted)
         symbol, tf, limit = wanted.get("symbol"), wanted.get("tf"), wanted.get("limit")
         if not isinstance(limit, int) or isinstance(limit, bool):
             limit = K.DEFAULT_LIMIT
@@ -298,6 +355,62 @@ class LiveController:
 
     async def refresh_candles_if_due(self, *, max_age_s: float) -> bool:
         return await self._extra_if_due("candles", self.refresh_candles, max_age_s)
+
+    def _engine_candles(self, base: Any, wanted: dict[str, Any]) -> Any:
+        """引擎模式的 K 线（P4）：周期按 ``ENGINE_PERIOD_MS``（八个周期）取最新的连续一段，DMR 用引擎记下的原值、不做推断
+        （``dmr_window=None``）。不发加大请求（v2-#19 的台账只认缺省模式的两个周期）。"""
+        symbol, tf, limit = wanted.get("symbol"), wanted.get("tf"), wanted.get("limit")
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            limit = K.DEFAULT_LIMIT
+        view = K.compose(base, None, tf, limit, periods=EV.ENGINE_PERIOD_MS, dmr_window=None)
+        self.candles_symbol = symbol if isinstance(symbol, str) else None
+        self.candles_tf = tf if isinstance(tf, str) else None
+        self.candles_gap = K.gap_note(base, view, limit)
+        return view
+
+    # ------------------------------------------------------------ 引擎模式的页面数据（P4；缺省模式下没有页面调用，内核也答 404）
+
+    async def refresh_engine_symbols(self) -> None:
+        """多币种任务页：``GET /engine/symbols``。规则同名单（传输失败算失联，内核回错误只记在 errors 里）。"""
+        await self._refresh_extra("engine_symbols", lambda: self.api.engine_symbols(self.session.token))
+
+    async def refresh_engine_symbols_if_due(self, *, max_age_s: float) -> bool:
+        return await self._extra_if_due("engine_symbols", self.refresh_engine_symbols, max_age_s)
+
+    async def refresh_engine_symbol(self, symbol: str | None = None, *, cycles: int = ENGINE_SYMBOL_CYCLES) -> None:
+        """任务页点开一行：``GET /engine/symbols/{symbol}?cycles=``。只在点开时拉；``symbol`` 给了就记住。"""
+        if symbol is not None:
+            self.engine_symbol_query = symbol
+        wanted = self.engine_symbol_query
+        if wanted is None:
+            return
+        await self._refresh_extra("engine_symbol", lambda: self.api.engine_symbol(self.session.token, wanted, cycles=cycles))
+
+    async def refresh_orders(self) -> None:
+        """订单成交页的订单页签：``GET /orders``（整个对象：``system``、``exchange_algo``、``snapshot_ms``）。"""
+        await self._refresh_extra("orders", lambda: self.api.orders(self.session.token))
+
+    async def refresh_orders_if_due(self, *, max_age_s: float) -> bool:
+        return await self._extra_if_due("orders", self.refresh_orders, max_age_s)
+
+    async def refresh_engine_fills(self, query: dict[str, Any] | None = None) -> None:
+        """订单成交页的成交页签：``GET /engine/fills``（缺省 ``limit=200``）；``query`` 给了就记住。"""
+        if query is not None:
+            self.engine_fills_query = {"limit": ENGINE_FILLS_LIMIT, **query}
+        wanted = dict(self.engine_fills_query)
+        await self._refresh_extra("engine_fills", lambda: self.api.engine_fills(self.session.token, **wanted))
+
+    async def refresh_engine_fills_if_due(self, *, max_age_s: float) -> bool:
+        return await self._extra_if_due("engine_fills", self.refresh_engine_fills, max_age_s)
+
+    async def refresh_account_history(self) -> None:
+        """统计页的权益曲线（第二阶段 C-6）：``GET /engine/account_history``，最近 7 天、最多 500 点。只有统计页在线时才拉。"""
+        since = max(self._clock.now_ms() - ACCOUNT_HISTORY_WINDOW_MS, 0)
+        await self._refresh_extra(ACCOUNT_HISTORY_PART, lambda: self.api.engine_account_history(
+            self.session.token, since_ms=since, max_points=ACCOUNT_HISTORY_POINTS))
+
+    async def refresh_account_history_if_due(self, *, max_age_s: float) -> bool:
+        return await self._extra_if_due(ACCOUNT_HISTORY_PART, self.refresh_account_history, max_age_s)
 
     async def refresh(self, parts: Iterable[str] = PARTS) -> None:
         """重新拉取指定的部分。同一时刻只飞一个批次；要的部分已被排队/在飞的批次覆盖就直接等它。"""

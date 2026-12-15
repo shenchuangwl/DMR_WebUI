@@ -108,7 +108,7 @@ async def caller_of(request: Request, principal: Principal) -> Caller:
     """登录主体 → 操作主体；会话是否持有未到期的席位在这里查（本机令牌不占席位）。"""
     holds = principal.is_session and bool((await services_of(request).seat.view(principal))["mine"])
     return Caller(operator=principal.operator, session_id=principal.session_id, is_session=principal.is_session,
-                  holds_seat=holds, reauth_ms=principal.reauth_ms)
+                  holds_seat=holds, reauth_ms=principal.reauth_ms, role=principal.role)
 
 
 def verifier_of(request: Request, principal: Principal) -> Callable[[str], Awaitable[Any]]:

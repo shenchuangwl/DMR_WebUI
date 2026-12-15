@@ -16,7 +16,7 @@ STANDIN_BANNER = "替身环境 · 非真实交易"
 LIVE_BANNER = "操作会动真实资金"
 
 ENV_LABELS = {"standin": "替身（standin）", "testnet": "测试网", "mainnet_shadow": "主网只读影子",
-              "mainnet_live": "主网实盘"}
+              "mainnet_live": "主网实盘", "engine": "引擎模式"}
 MODEL_LABELS = {"m1": "模型 1 · 完全自动化量化交易", "m2": "模型 2 · 接管手动订单", "m3": "模型 3 · AI（预留）"}
 GATE_LABELS = {"stopped": "已停止开仓", "running": "运行中"}
 SUPPRESSION_LABELS = {

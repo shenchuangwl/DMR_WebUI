@@ -8,6 +8,10 @@
 # ============================================================
 import os
 
+# 示例模板标记：tests/offline/run_multi.py 和控制台测试据此认出「从示例复制的配置」，
+# 跳过按原策略配置（DMR 6/12 周期、纠错序列表）核对的测试。换成原策略的完整配置时删掉这一行。
+BIT_CONFIG_IS_TEMPLATE = True
+
 API_KEY = os.environ.get('BINANCE_API_KEY', '')
 API_SECRET = os.environ.get('BINANCE_API_SECRET', '')
 
@@ -19,10 +23,16 @@ STRATEGY_ID_SHORT = 'BIT_SHORT'
 
 TIMEFRAME_LONG = '4h'
 TIMEFRAME_SHORT = '15m'
+# Binance 支持的全部 K 线周期；多币种引擎按这张表校验长短周期
+SUPPORTED_TIMEFRAMES = [
+    '1m', '3m', '5m', '15m', '30m',
+    '1h', '2h', '4h', '6h', '8h', '12h',
+    '1d', '3d', '1w', '1M',
+]
 TIMEFRAME_MINUTES = {
     '1m': 1, '3m': 3, '5m': 5, '15m': 15, '30m': 30,
     '1h': 60, '2h': 120, '4h': 240, '6h': 360, '8h': 480,
-    '12h': 720, '1d': 1440,
+    '12h': 720, '1d': 1440, '3d': 4320, '1w': 10080, '1M': 43200,
 }
 
 DMR_LONG_PERIOD = 12
@@ -58,20 +68,43 @@ def unregister_config_change_callback(callback):
         _config_change_callbacks.remove(callback)
 
 
-def get_current_correction_config():
-    """返回当前纠错配置。
+def get_adaptive_correction_config(long_timeframe, short_timeframe):
+    """按（长周期, 短周期）返回纠错配置；多币种引擎的 make_symbol_config 按币种调用。
 
-    键名是公开代码的硬契约：config/first_short_term_config.py 等模块
-    直接按下列键取值，缺任何一个都会在 import 期抛 KeyError。
+    示例不带纠错序列表，所以任何组合都按原策略「没有匹配序列」时的自适应规则取值：
+    长周期 ≥ 1h 阈值 0.0005，≥ 15m 为 0.0003，更短为 0.0001。
+    纠错在 DMR 越过 ±阈值且方向与持仓相反时触发；阈值越小越灵敏，0 表示 DMR 一旦与持仓方向相反就触发。
     """
+    long_minutes = TIMEFRAME_MINUTES.get(long_timeframe, 240)
+    short_minutes = TIMEFRAME_MINUTES.get(short_timeframe, 60)
+    if long_minutes >= 60:
+        base_threshold = 0.0005
+    elif long_minutes >= 15:
+        base_threshold = 0.0003
+    else:
+        base_threshold = 0.0001
     return {
-        'correction_threshold': 0.0,          # 0 表示不触发纠错
-        'correction_min_interval_long': 3600,  # 秒
-        'correction_min_interval_short': 3600,
+        'correction_threshold': base_threshold,
+        'correction_min_interval_long': max(long_minutes * 60 * 2, 3600),   # 秒，最少 1 小时
+        'correction_min_interval_short': max(short_minutes * 60, 1800),     # 秒，最少 30 分钟
+        'position_correction_enabled': True,
+        'sequence_id': None,
+        'timeframe_combination': f"{long_timeframe}/{short_timeframe}",
+        'matched_sequence': 'N/A',
+        'match_type': 'adaptive',
+        'match_score': 0.0,
+        'description': f"自适应生成配置 - {long_timeframe}/{short_timeframe}",
         'is_matched_sequence': False,
-        'sequence_id': 'none',
-        'timeframe_combination': {'long': TIMEFRAME_LONG, 'short': TIMEFRAME_SHORT},
     }
+
+
+def get_current_correction_config():
+    """返回当前全局周期组合（TIMEFRAME_LONG / TIMEFRAME_SHORT）的纠错配置。
+
+    键名是公开代码的硬契约：bit/config/bit_short_term_config.py 等模块
+    直接按这些键取值，缺任何一个都会在 import 期抛 KeyError。
+    """
+    return get_adaptive_correction_config(TIMEFRAME_LONG, TIMEFRAME_SHORT)
 
 
 def get_correction_threshold():

@@ -81,10 +81,20 @@ load_var_dir() {
 }
 
 # 读环境变量、校验、导出给三个进程用的那几个；任何一项无效就以退出码 2 结束。不创建任何目录、不启动任何东西。
+# DMR_ENV 只接受 standin（替身环境，起三个进程）和 engine（引擎模式，见 load_engine_config）；
+# DMR_STANDIN_ENABLED 记下这次要不要起、停、查替身交易所（1 要，0 不要），dev_start.sh、dev_stop.sh、print_status 看它。
 load_config() {
   DMR_ENV="${DMR_ENV:-standin}"
-  [ "$DMR_ENV" = standin ] || die 2 "开发脚本只用于替身环境（DMR_ENV=standin），当前 DMR_ENV=$DMR_ENV"
+  case "$DMR_ENV" in
+    standin) DMR_STANDIN_ENABLED=1 ;;
+    engine) DMR_STANDIN_ENABLED=0 ;;
+    *) die 2 "开发脚本只用于替身环境或引擎模式（DMR_ENV=standin 或 DMR_ENV=engine），当前 DMR_ENV=$DMR_ENV" ;;
+  esac
   unset DMR_ALLOW_LIVE
+  if [ "$DMR_STANDIN_ENABLED" = 0 ]; then
+    load_engine_config
+    return 0
+  fi
   DMR_STANDIN_PORT="${DMR_STANDIN_PORT:-18220}"
   DMR_KERNEL_PORT="${DMR_KERNEL_PORT:-18200}"
   DMR_CONSOLE_PORT="${DMR_CONSOLE_PORT:-18210}"
@@ -107,6 +117,32 @@ load_config() {
   export DMR_KERNEL_HOST=127.0.0.1 DMR_CONSOLE_HOST=127.0.0.1
   export DMR_STANDIN_URL="http://127.0.0.1:$DMR_STANDIN_PORT"
   export DMR_STANDIN_TOKEN_FILE="$DMR_VAR_DIR/standin/kernel.token"
+}
+
+# 引擎模式（DMR_ENV=engine）的配置，只由 load_config 调用。交易由多币种引擎做，引擎由它自己的服务单元起停
+# （模板 deploy/engine/dmr-engine.service），这里只管内核和控制台：不起替身交易所，所以不读、不查替身交易所的端口和行情源，
+# 也不给内核替身交易所的地址和令牌文件。
+#   DMR_BRIDGE_DIR  桥接目录，必须是绝对路径；没设就不导出，让内核用缺省（webui 根的上一级的 data/bit_multi，和引擎的缺省相同）
+#   DMR_BACKUP_DIR  账本在线备份目录；设了就原样导出（P5 的服务单元设成 webui/backup-engine），没设内核用缺省 webui/backup
+load_engine_config() {
+  DMR_KERNEL_PORT="${DMR_KERNEL_PORT:-18200}"
+  DMR_CONSOLE_PORT="${DMR_CONSOLE_PORT:-18210}"
+  check_port DMR_KERNEL_PORT
+  check_port DMR_CONSOLE_PORT
+  if [ "$DMR_KERNEL_PORT" = "$DMR_CONSOLE_PORT" ]; then
+    die 2 "两个端口必须不同：DMR_KERNEL_PORT=$DMR_KERNEL_PORT DMR_CONSOLE_PORT=$DMR_CONSOLE_PORT"
+  fi
+  check_loopback_host DMR_KERNEL_HOST
+  check_loopback_host DMR_CONSOLE_HOST
+  case "${DMR_BRIDGE_DIR:-}" in
+    ""|/*) ;;
+    *) die 2 "DMR_BRIDGE_DIR 必须是绝对路径，收到 '$DMR_BRIDGE_DIR'" ;;
+  esac
+  load_var_dir
+  export DMR_ENV DMR_KERNEL_PORT DMR_CONSOLE_PORT
+  export DMR_KERNEL_HOST=127.0.0.1 DMR_CONSOLE_HOST=127.0.0.1
+  if [ -n "${DMR_BRIDGE_DIR:-}" ]; then export DMR_BRIDGE_DIR; fi
+  if [ -n "${DMR_BACKUP_DIR:-}" ]; then export DMR_BACKUP_DIR; fi
 }
 
 # 启停脚本的等待时限（秒）；任何一项不是非负数就以退出码 2 结束
@@ -363,9 +399,12 @@ report_supervisor() {
   report_line supervise "$pid" "$alive" - - "$note"
 }
 
+# 引擎模式（DMR_STANDIN_ENABLED=0）没有替身交易所，不列那一行；多币种引擎不由这些脚本管，也不列
 print_status() {
   STATUS_OK=1
-  report_service standin "替身交易所" "http://127.0.0.1:$DMR_STANDIN_PORT" health_standin
+  if [ "${DMR_STANDIN_ENABLED:-1}" = 1 ]; then
+    report_service standin "替身交易所" "http://127.0.0.1:$DMR_STANDIN_PORT" health_standin
+  fi
   report_kernel
   report_supervisor
   report_service console "Web 控制台" "http://127.0.0.1:$DMR_CONSOLE_PORT" health_console

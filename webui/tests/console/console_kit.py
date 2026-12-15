@@ -383,3 +383,68 @@ def lost(kind: str = "connect") -> KernelUnreachable:
 
 def dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
+
+
+# ------------------------------------------------------------------ 引擎模式（P4，只追加；上面的函数和类不改）
+
+def make_engine_state(**over: Any) -> dict:
+    """引擎模式的 GET /state 样例（P3 约定 §6.3 + P4 约定 §3.6）：env = engine，多一个顶层键 engine；关键字参数深度合并。"""
+    base = make_state(
+        env="engine", standin=False,
+        account={"known": True, "equity": "1000", "available": "900", "wallet": None, "at_ms": START_MS - 2_000, "stale": False},
+        counts={"managed": 2, "unprotected": 1, "taking_over": 0, "closing": 0, "pending": 0, "external": 1},
+        list={"known": True, "valid": True, "reason": "", "member_count": 12, "valid_until_ms": START_MS + 3_600_000},
+        limits={"used": 2, "reserved": 0, "cap": 30, "stale": False, "leverage": "0.8456", "leverage_cap": 10.0},
+        risk={"loaded": True, "stale": False, "account_tripped": None, "daily_loss_tripped": None, "drawdown_tripped": None,
+              "model_tripped": None, "reasons": [], "limits_missing": []},
+        me={"operator": "dev1", "principal": "session", "reauth_valid_until_ms": None, "role": "developer",
+            "role_label": "项目总开发师", "role_stored": "developer"},
+    )
+    base["engine"] = {
+        "link": "ok", "reason": None, "mode": "dry", "program": "short", "model": "m1", "model_agrees": True,
+        "boot_id": "boot-1", "pid": 4242, "started_ms": START_MS - 600_000,
+        "heartbeat_ms": START_MS - 5_000, "heartbeat_age_ms": 5_000, "gate_armed": True,
+        "selfcheck": {"ok": True, "failed": [], "updated_ms": START_MS - 500_000,
+                      "items": {"hedge_mode": {"ok": True, "detail": "双向持仓"}, "api_keys": {"ok": True, "detail": ""}}},
+        "last_cycle": {"cycle_id": 41, "timeframe": "30m", "trigger_ms": START_MS - 120_000, "started_ms": START_MS - 120_000,
+                       "finished_ms": START_MS - 108_000, "duration_ms": 12_345, "symbols": 12, "ok": 12, "errors": 0,
+                       "skipped": 0, "opens": 1, "closes": 0, "settings_version": 7, "note": ""},
+        "leverage_blocked": False, "gross_notional": "845.60", "capital_basis": "1000",
+        "opens_today": 3, "denials_today": 2, "business_date": "2025-10-09", "rate_limited_until_ms": None,
+        "settings_version_seen": 7, "ledger_errors": 0,
+        "bridge": {"dir": "/tmp/bridge", "kernel_boot_id": "k-1", "settings_written_ms": START_MS - 60_000, "settings_version": 7,
+                   "settings_written": True, "settings_ok": True, "settings_problem": None,
+                   "watchlist_written_ms": START_MS - 60_000, "watchlist_written": True, "watchlist_valid": True,
+                   "watchlist_reason": None, "watchlist_members": 12,
+                   "effective": {"gate": "stopped", "model": "m1", "trade_notional_usdt": 10.0, "capital_usdt": None,
+                                 "timeframe_short": "30m", "timeframe_long": "2h", "max_symbols": 30, "leverage_cap": 10.0,
+                                 "live_confirm": False, "long_program": False, "kernel_boot_id": "k-1"}},
+    }
+    return deep_merge(base, over)
+
+
+@dataclass
+class EngineFakeKernelClient(FakeKernelClient):
+    """引擎模式用的假客户端：``post`` 认仅限关键字的 ``timeout_s``（记在 ``post_timeouts`` 里），另有三个 ``/engine/*`` 只读方法。
+    ``FakeKernelClient`` 本身不改（缺省模式的 ``post(token, path, body)`` 不认识 ``timeout_s``）。"""
+
+    post_timeouts: list[tuple[str, Any]] = field(default_factory=list)
+
+    async def state(self, token: str) -> dict:
+        return await self._answer("state", (token,), {}, make_engine_state(), token=token)
+
+    async def post(self, token: str, path: str, body: Any = None, *, timeout_s: float | None = None) -> dict:
+        self.post_timeouts.append((path, timeout_s))
+        return await super().post(token, path, body)
+
+    async def engine_symbols(self, token: str) -> dict:
+        return await self._answer("engine_symbols", (token,), {}, {"items": [], "cycle": None, "engine": {"link": "ok"}},
+                                  token=token)
+
+    async def engine_symbol(self, token: str, symbol: str, *, cycles: int = 20) -> dict:
+        return await self._answer("engine_symbol", (token, symbol), {"cycles": cycles},
+                                  {"symbol": symbol, "cycles": [], "orders": [], "gate_events": [], "engine": {"link": "ok"}},
+                                  token=token)
+
+    async def engine_fills(self, token: str, **query: Any) -> dict:
+        return await self._answer("engine_fills", (token,), query, {"items": [], "engine": {"link": "ok"}}, token=token)

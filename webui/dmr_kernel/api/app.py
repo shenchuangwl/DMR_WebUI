@@ -29,6 +29,7 @@ from dmr_kernel.api import (
     routes_ops,
     routes_read,
 )
+from dmr_kernel.api import routes_engine  # 第二阶段 K-10：暂停表人工解除；单列一行，上面的不动
 from dmr_kernel.api.context import ApiContext, Services, build_services
 from dmr_kernel.api.deps import require_principal
 from dmr_kernel.api.errors import ApiError
@@ -138,6 +139,7 @@ def create_app(ctx: ApiContext, services: Services | None = None) -> FastAPI:
     app.include_router(routes_read.authed, prefix=BASE)
     # 配置修改与操作员创建要先于 routes_ops 挂上：路径匹配先到先得，routes_ops 里 PUT /config/{key} 的 501 占位要被盖住
     app.include_router(routes_config.router, prefix=BASE)
+    app.include_router(routes_engine.authed, prefix=BASE)   # 第二阶段 K-10：缺省模式下答兜底路由的 404
     app.include_router(routes_admin.router, prefix=BASE)
     # M2 的操作入口：一键全平与切换（routes_bulk）、启停与单仓操作（routes_ops.real）；占位只剩尚未实现的路径
     app.include_router(routes_bulk.router, prefix=BASE)

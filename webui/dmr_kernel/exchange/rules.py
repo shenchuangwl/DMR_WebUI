@@ -3,6 +3,7 @@
 ``refresh`` 经适配层的 ``load_instruments`` 整份换新；失败（``Unknown``、空清单）保持旧缓存并返回 False——
 绝不把「读不到」当成「没有合约」。``lookup_list_code`` 是 F10 第 4 步的查表：拿名单里的原始合约代码精确匹配，
 只认 PERPETUAL、USDT 计价、TRADING 状态的合约；不补 ``USDT``、不猜 ``1000`` 前缀、不改大小写，中文合约名照原样。
+第二阶段 K-7（WP-14）：已排定下架/交割的永续合约（``Instrument.delivery_scheduled``）也不认，名单里的这种币进 ``rejected``。
 ``get`` 则对任何已知合约都返回规则（持仓所在的合约即使已不在交易状态，也要能查到步长）。
 
 适配层返回的 ``AuthConfigError`` 等程序或配置错误不在这里吞掉。
@@ -33,7 +34,7 @@ class InstrumentRules:
 
     def lookup_list_code(self, code: str) -> Instrument | None:
         found = self._by_symbol.get(code)
-        if found is not None and found.tradable:
+        if found is not None and found.tradable and not found.delivery_scheduled:
             return found
         return None
 

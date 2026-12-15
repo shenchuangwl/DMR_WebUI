@@ -23,6 +23,7 @@ from fastapi.responses import RedirectResponse
 from nicegui import ui
 from nicegui.elements.mixins.text_element import TextElement
 
+from dmr_console import engineviews as EV
 from dmr_console import riskviews as R
 from dmr_console import views as V
 from dmr_console.app import TITLE, ConsoleUi
@@ -413,6 +414,9 @@ def account_subs(state: Any) -> tuple[str, str, str]:
 
 
 def build(shell: Shell) -> None:
+    if EV.is_engine(shell.controller.state, shell.controller.env_hint):  # 引擎模式另一套版面（§6.4 /risk）
+        build_engine(shell)
+        return
     controller = shell.controller
     tz = shell.console.tz
     shell.page_header(tr(PAGE_TITLE), tr(SUBTITLE), icon="o_shield")
@@ -566,5 +570,48 @@ def build(shell: Shell) -> None:
 
     shell.on_theme_change(redraw)
     shell.on_updown_change(redraw)
+    shell.add_updater(update)
+    update()
+
+
+# ------------------------------------------------------------------ 引擎模式（P4，接口约定 §6.4 /risk）
+
+ENGINE_SUBTITLE = N_("账户、总杠杆、名额与引擎自检（只读）")
+ENGINE_BLOCK_ICONS = {"account": "o_account_balance", "leverage": "o_speed", "slots": "o_event_seat", "selfcheck": "o_fact_check",
+                      # 第二阶段 C-4 追加的四块（渲染循环不变，按块通用渲染）
+                      "margin": "o_account_balance_wallet", "holds": "o_pause_circle", "exchange": "o_sync_alt",
+                      "account_config": "o_manage_accounts"}
+
+
+def build_engine(shell: Shell) -> None:
+    """引擎模式的风险中心：四块（账户、总杠杆、名额、引擎自检），视图由 ``EV.risk_blocks`` 生成；原来的日亏损、回撤、
+    模型级限额几块不显示，底部写一句原因。自检还没做完时自检一块只写一句，不逐项列。"""
+    controller = shell.controller
+    tz = shell.console.tz
+    rendered = {"state": None}
+    shell.page_header(tr(PAGE_TITLE), tr(ENGINE_SUBTITLE), icon="o_shield")
+    with shell.body:
+        blocks_box = ui.element("div").classes("dmr-eng-blocks").mark("rk-engine-blocks")
+        ui.label(tr(EV.RISK_FOOTER)).classes("dmr-eng-note").mark("rk-engine-footer")
+
+    def draw() -> None:
+        blocks_box.clear()
+        with blocks_box:
+            for block in EV.risk_blocks(controller.state, tz=tz):
+                with kit.panel(block.title, icon=ENGINE_BLOCK_ICONS.get(block.key), marker=f"rk-engine-{block.key}"):
+                    for index, row in enumerate(block.rows):
+                        with ui.element("div").classes("dmr-eng-kv").mark(f"rk-engine-{block.key}-row-{index}"):
+                            ui.label(row.label).classes("dmr-eng-kv__label")
+                            ui.label(row.text).classes(f"dmr-eng-kv__value dmr-eng-tone--{row.tone}").mark(
+                                f"rk-engine-{block.key}-value-{index}")
+                    if block.note:
+                        kit.kernel_text(ui.label(block.note).classes("dmr-eng-note").mark(f"rk-engine-{block.key}-note"))
+
+    def update() -> None:
+        key = (controller.versions["state"], controller.loaded("state"))
+        if rendered["state"] != key:
+            rendered["state"] = key
+            draw()
+
     shell.add_updater(update)
     update()

@@ -16,6 +16,8 @@
 - 单笔净盈亏分布：等宽区间（宽度取 1、2、5 乘 10 的整数次幂，区间边界是宽度的整数倍，所以 0 一定是边界），左闭右开，统计笔数。
 - 着色按显示值（两位小数）判断：显示为 0.00 时用中性色（P-18c）。
 - 夏普比率不提供：内核没有权益时间序列。
+- 引擎模式（第二阶段 C-6）：页面上的最大回撤、最长连续亏损改用内核 ``/stats.engine_extra``（全区间），另有账户权益曲线；
+  口径说明的第 2、3、5、7 条相应换成 ``method_notes(engine=True)`` 的写法，以上缺省模式口径不变。
 
 图表选项（ECharts）：画布不认 CSS 变量，颜色与字体用带「:」前缀的键——NiceGUI 在浏览器里把它的值当 JS 求值（与 ``components/grids.py``
 的列定义同一机制）。这里的 JS 全是 ``CHART_JS`` 里的常量：从 ``body`` 读当前主题（含「跟随系统」）的 ``--dmr-*`` 令牌，或者格式化
@@ -645,20 +647,81 @@ def histogram_aria(analysis: Analysis) -> str:
         n=len(analysis.points), bins=len(hist.bins), width=width)
 
 
+# ------------------------------------------------------------------ 第二阶段（C-6）：引擎模式的账户权益曲线
+
+@dataclass(frozen=True)
+class EquityPoint:
+    ts_ms: int
+    equity: Decimal
+
+
+def account_points(data: Any) -> list[EquityPoint]:
+    """``GET /engine/account_history`` 的 ``items`` →（时刻, 权益），按时刻升序；时刻或权益不是数的条目跳过。"""
+    points = []
+    for item in _items(data):
+        ts_ms, equity = _int(item.get("ts_ms")), _decimal(item.get("equity"))
+        if ts_ms is not None and equity is not None:
+            points.append(EquityPoint(ts_ms, equity))
+    points.sort(key=lambda point: point.ts_ms)
+    return points
+
+
+def account_equity_option(points: Sequence[EquityPoint], *, tz: tzinfo | None, updown: str) -> dict[str, Any]:
+    """引擎模式统计页的权益折线（最近 7 天、最多 500 点）。样式沿用累计净盈亏图（``chart-1`` 色、两位舍入、横轴是本机时区的时刻）；
+    JS 只有 ``CHART_JS`` 里的常量。``updown`` 只为与其他图表同形（权益曲线不按涨跌着色）。"""
+    del updown
+    line = {"name": tr("权益"), "type": "line", "data": [_num(point.equity) for point in points],
+            "showSymbol": len(points) <= SHOW_SYMBOLS_UP_TO, "symbolSize": 5, "z": 3,
+            "lineStyle": {"width": 2, ":color": token_js("chart-1")}, "itemStyle": {":color": token_js("chart-1")}}
+    option = _base()
+    option.update({
+        "grid": {"left": 8, "right": 12, "top": 16, "bottom": 8},
+        "xAxis": _axis("category", data=[fmt_time(point.ts_ms, tz) for point in points], boundaryGap=False,
+                       axisLabel={":formatter": MINUTE_LABEL_JS}),
+        "yAxis": _axis("value", scale=True, splitNumber=4),
+        "series": [line],
+    })
+    return option
+
+
+def account_equity_aria(points: Sequence[EquityPoint]) -> str:
+    last = points[-1].equity if points else None
+    return tr("权益曲线：{n} 个点，最新 {last} USDT").format(n=len(points), last=fmt_money(last) if last is not None else DASH)
+
+
 # ------------------------------------------------------------------ 口径说明
 
-def method_notes(tz_label: str) -> list[str]:
-    """统计页「口径说明」里的控制台口径（内核口径另见页面上原有的那一条）。"""
+def method_notes(tz_label: str, *, engine: bool = False) -> list[str]:
+    """统计页「口径说明」里的控制台口径（内核口径另见页面上原有的那一条）。
+
+    ``engine`` 为真（引擎模式的统计页，第二阶段 C-6 第 4 条与审查 C-V-1）：派生指标里的最大回撤、最长连续亏损改由内核
+    ``/stats.engine_extra`` 按所选区间的全部已平仓交易计算，所以第 2、3 条写明这两项的来源，第 5 条的「只含最近的交易」不含这两项，
+    第 7 条不再说「内核没有权益时间序列」（引擎模式另有账户权益曲线）。条数不变；缺省模式（``engine`` 为假）文字与原来逐字相同。"""
+    if engine:
+        drawdown = tr("派生指标里的最大回撤由内核按所选区间的全部已平仓交易计算：累计净盈亏按平仓时间从早到晚累加，起点为 0，回撤是"
+                      "累计净盈亏低于此前最高点（含起点）的差额，取最深的一次，单位 USDT。其余派生指标与图表由控制台按逐笔数据计算"
+                      "（Decimal），累计净盈亏图的阴影是按这些逐笔数据算出的最大回撤区间。")
+        streak = tr("最长连续亏损由内核按所选区间的全部已平仓交易计算：按平仓时间顺序，净盈亏小于 0 的交易连续出现的最多笔数，净盈亏不"
+                    "小于 0 的交易打断连续。平均每笔净盈亏 = 内核净盈亏合计 ÷ 笔数；盈利笔均值与亏损笔均值取净盈亏大于 0、小于 0 的交易"
+                    "的平均值（内核没有给出，由控制台按逐笔数据计算）。")
+        coverage = tr("逐笔数据一次最多取 {limit} 笔（内核单次上限）；超出时除最大回撤、最长连续亏损外，派生指标与图表只含最近的交易，"
+                      "页面上会标明。笔数少于 {n} 笔时样本较少，仅供参考。")
+        sharpe = tr("不提供夏普比率：按逐笔净盈亏算出的比率不能代表账户层面的风险调整收益。")
+    else:
+        drawdown = tr("派生指标与图表由控制台按逐笔数据计算（Decimal）：累计净盈亏按平仓时间从早到晚累加，起点为 0；回撤是累计净盈亏低于"
+                      "此前最高点（含起点）的差额，最大回撤附发生区间，单位 USDT。")
+        streak = tr("最长连续亏损：按平仓时间顺序，净盈亏小于 0 的交易连续出现的最多笔数，净盈亏不小于 0 的交易打断连续。平均每笔净盈亏 = "
+                    "内核净盈亏合计 ÷ 笔数；盈利笔均值与亏损笔均值取净盈亏大于 0、小于 0 的交易的平均值（内核没有给出，由逐笔数据计算）。")
+        coverage = tr("逐笔数据一次最多取 {limit} 笔（内核单次上限）；超出时派生指标与图表只含最近的交易，页面上会标明。笔数少于 {n} 笔时"
+                      "样本较少，仅供参考。")
+        sharpe = tr("不提供夏普比率：内核没有权益时间序列，按逐笔净盈亏算出的比率不能代表账户层面的风险调整收益。")
     return [
         tr("上方三个大数字与绩效明细由内核按所选区间的全部已平仓交易计算，控制台只做格式化。"),
-        tr("派生指标与图表由控制台按逐笔数据计算（Decimal）：累计净盈亏按平仓时间从早到晚累加，起点为 0；回撤是累计净盈亏低于此前最高点"
-           "（含起点）的差额，最大回撤附发生区间，单位 USDT。"),
-        tr("最长连续亏损：按平仓时间顺序，净盈亏小于 0 的交易连续出现的最多笔数，净盈亏不小于 0 的交易打断连续。平均每笔净盈亏 = 内核"
-           "净盈亏合计 ÷ 笔数；盈利笔均值与亏损笔均值取净盈亏大于 0、小于 0 的交易的平均值（内核没有给出，由逐笔数据计算）。"),
+        drawdown,
+        streak,
         tr("每日净盈亏按本机时区（{tz}）的平仓日期汇总；按合约净盈亏不含混合仓，与按合约分组表同口径，合约较多时只画净盈亏最高与最低各 "
            "{half} 个；分布图按等宽区间统计笔数，区间左闭右开。").format(tz=tz_label, half=MAX_SYMBOL_BARS // 2),
-        tr("逐笔数据一次最多取 {limit} 笔（内核单次上限）；超出时派生指标与图表只含最近的交易，页面上会标明。笔数少于 {n} 笔时样本较少，"
-           "仅供参考。").format(limit=ANALYSIS_LIMIT, n=SMALL_SAMPLE),
+        coverage.format(limit=ANALYSIS_LIMIT, n=SMALL_SAMPLE),
         tr("盈亏着色按显示值判断：显示为 0.00 时用中性色。"),
-        tr("不提供夏普比率：内核没有权益时间序列，按逐笔净盈亏算出的比率不能代表账户层面的风险调整收益。"),
+        sharpe,
     ]

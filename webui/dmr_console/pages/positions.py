@@ -24,6 +24,7 @@ from fastapi.responses import RedirectResponse
 from nicegui import ui
 from nicegui.elements.mixins.text_element import TextElement
 
+from dmr_console import engineviews as EV
 from dmr_console import labels as L
 from dmr_console import operations as O
 from dmr_console import riskviews as R
@@ -355,6 +356,9 @@ def _grid_panel(title: str, *, subtitle: str | None = None, marker: str, icon: s
 
 
 def build(shell: Shell) -> None:
+    if EV.is_engine(shell.controller.state, shell.controller.env_hint):  # 引擎模式另一套版面（§6.4 持仓页）
+        build_engine(shell)
+        return
     controller = shell.controller
     config = shell.console.config
     dialogs = OpDialogs(shell)
@@ -564,3 +568,118 @@ def build(shell: Shell) -> None:
     shell.add_poller(poll_orders)
     shell.add_updater(update)
     ui.timer(0.01, feed.refresh, once=True)
+
+
+# ------------------------------------------------------------------ 引擎模式（P4，接口约定 §6.4 持仓页）
+
+ENGINE_SUBTITLE = N_("引擎记录的持仓和账户里引擎没有记录的仓；行内操作是否可用以内核判定为准")
+
+
+def build_engine(shell: Shell) -> None:
+    """引擎模式的持仓页：三组（策略开仓、接管、账户里有而引擎没有记录；引擎记录的仓归属认不出时另列「其他引擎持仓」），
+    分组、行、列、数字卡全部由 ``engineviews`` 给出。行内只有「部分平仓」「平掉此仓」（只对引擎记录的托管仓）；
+    五个逐仓接管按钮那一块不建（引擎接管不走内核的接管流程）。「账户里有、引擎没有记录」一组没有任何按钮。"""
+    controller = shell.controller
+    tz = shell.console.tz
+    dialogs = OpDialogs(shell)
+    row_buttons: dict[str, list[ui.button]] = {"partial_close": [], "close_one": []}
+    rendered = {"positions": None, "rows": None}
+    groups_box: dict[str, Any] = {}
+
+    header = shell.page_header(tr(PAGE_TITLE), tr(ENGINE_SUBTITLE), icon="o_account_balance_wallet")
+    header.title.classes("dmr-page-title")
+    with header.actions:
+        shell.utility_button(tr("刷新"), shell.refresh_now, "btn-refresh")
+
+    with shell.body:
+        # 第二阶段 C-5 第 1 条：页头下的两行提示——行情是引擎上一轮哪个时刻的值；持仓币的合约已不可交易（只提示）
+        engine_notes = {key: ui.label("").classes("dmr-eng-note" + (" dmr-eng-note--warn" if key == "no_market" else "")).mark(
+            f"pos-engine-note-{key}") for key in ("quote", "no_market")}
+        for label in engine_notes.values():
+            label.set_visibility(False)
+        with kit.kpi_grid(marker="pos-kpis").classes("dmr-pos-kpis"):
+            kpis = {card.key: kit.kpi_tile(card.title, marker=f"pos-kpi-{card.key}")
+                    for card in EV.engine_position_kpis(None, None)}
+        with kit.panel(tr("持仓操作"), icon="o_tune", marker="rowops") as rowops_panel:
+            rowops_panel.root.classes("dmr-rowops")
+            rowops_panel.title.classes("dmr-h2")
+            rowops_reason = kit.kernel_text(ui.label("").classes("dmr-reason dmr-kernel-text").mark("rowops-reason"))
+            rowops = ui.column().classes("w-full gap-0 dmr-pos-oplist")
+        groups_holder = ui.column().classes("w-full gap-3")
+
+    def engine_managed() -> list[dict]:
+        """行内按钮只给引擎记录的托管仓（与缺省模式「持仓操作」同一条件：状态是托管中）。"""
+        return [p for p in (controller.positions or []) if isinstance(p, dict) and p.get("status") == "managed"]
+
+    def rebuild_rows() -> None:
+        rowops.clear()
+        row_buttons["partial_close"], row_buttons["close_one"] = [], []
+        managed = engine_managed()
+        with rowops:
+            if not managed:
+                ui.label(tr("（没有托管持仓）") if controller.loaded("positions") else tr("加载中…")).classes(
+                    "dmr-empty" if controller.loaded("positions") else "dmr-empty dmr-loading").mark("rowops-empty")
+            for pos in managed:
+                with ui.row().classes("items-center gap-2 dmr-pos-oprow").mark(f"rowop-{pos.get('id')}"):
+                    ui.label(tr("{symbol} {side} · 数量 {qty}").format(
+                        symbol=pos.get("symbol", ""), side=L.label_of(L.SIDE_LABELS, pos.get("side")), qty=pos.get("qty", ""))
+                    ).classes("dmr-rowop-name")
+                    with ui.row().classes("items-center gap-2 no-wrap dmr-pos-opbtns"):
+                        partial = ui.button(tr("部分平仓"), on_click=lambda pos=pos: dialogs.open_partial(pos)).props(
+                            "dense no-caps outline color=dmr-action-text").mark(f"btn-partial-{pos.get('id')}")
+                        one = ui.button(tr("平掉此仓"), on_click=lambda pos=pos: dialogs.open_close_one(pos)).props(
+                            "dense no-caps unelevated color=dmr-danger text-color=dmr-on-danger").classes("dmr-btn-danger").mark(
+                            f"btn-closeone-{pos.get('id')}")
+                        with_icon(one, DANGER_ICON)
+                    row_buttons["partial_close"].append(partial)
+                    row_buttons["close_one"].append(one)
+
+    def update_row_states() -> None:
+        states = row_action_states(controller.state, controller.link.status, operations_enabled=controller.operations_enabled)
+        for key, buttons in row_buttons.items():
+            for button in buttons:
+                button.enabled = states[key].enabled
+        reasons = [tr("{label}：{reason}").format(label=s.label, reason=s.reason) for s in states.values() if not s.enabled]
+        rowops_reason.set_text(tr("；").join(reasons))
+
+    def show_groups(loaded: bool) -> None:
+        groups = EV.engine_position_groups(controller.positions, controller.external, tz=tz)
+        groups_holder.clear()
+        groups_box.clear()
+        with groups_holder:
+            for group in groups:
+                panel = _grid_panel(tr(COUNT_TITLE).format(title=group.title, count=len(group.rows)) if loaded else group.title,
+                                    subtitle=group.hint, marker=f"group-{group.key}")
+                panel.root.classes("dmr-pos-group")
+                panel.title.mark(f"group-title-{group.key}")
+                if group.key == "untracked":
+                    panel.set_tone("warn" if group.rows else "neutral")
+                with panel.body:
+                    slot = GridSlot(f"grid-{group.key}", f"empty-{group.key}",
+                                    lambda rows, key=group.key: EV.engine_position_grid_options(key, rows))
+                    slot.show(list(group.rows), loaded=loaded)
+                groups_box[group.key] = panel
+        for card in EV.engine_position_kpis(controller.positions, controller.external) if loaded else []:
+            tile = kpis.get(card.key)
+            if tile is not None:
+                tile.set_value(card.value, sub=card.sub, tone=card.tone)
+
+    def show_engine_notes() -> None:
+        notes = {key: text for key, text, _tone in EV.positions_notes(controller.positions, controller.state, tz=tz)}
+        for key, label in engine_notes.items():
+            label.set_text(notes.get(key, ""))
+            label.set_visibility(key in notes)
+
+    def update() -> None:
+        show_engine_notes()
+        if rendered["rows"] != controller.versions["positions"]:
+            rendered["rows"] = controller.versions["positions"]
+            rebuild_rows()
+        update_row_states()
+        key = (controller.versions["positions"], controller.versions["external"], controller.loaded("positions"),
+               controller.loaded("external"))
+        if rendered["positions"] != key:
+            rendered["positions"] = key
+            show_groups(controller.loaded("positions") and controller.loaded("external"))
+
+    shell.add_updater(update)
